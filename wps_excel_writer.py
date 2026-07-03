@@ -133,9 +133,9 @@ class WPSExcelManager:
                 if self.worksheet is None:
                     self._reconnect()
                 
-                for i, value in enumerate(data):
-                    row = i + 1
-                    self.worksheet.Cells(row, 2).Value = value
+                start_cell = self.worksheet.Cells(1, 2)
+                end_cell = self.worksheet.Cells(len(data), 2)
+                self.worksheet.Range(start_cell, end_cell).Value = [[v] for v in data]
                 
                 self.workbook.Save()
                 print(f"[INFO] 数据写入成功: {data}")
