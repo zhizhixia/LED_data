@@ -211,10 +211,11 @@ class SerialPortManager:
                     float_values.append(round(float_value, 4))
             
             int16_start = self.data_offset_int16
+            int16_end = self.frame_length - 2
             int16_idx = 0
             while True:
                 start_idx = int16_start + int16_idx * 2
-                if start_idx + 2 <= len(raw_bytes):
+                if start_idx + 2 <= int16_end:
                     int16_bytes = raw_bytes[start_idx:start_idx + 2]
                     int16_value = self._bytes_to_int16(int16_bytes)
                     float_values.append(int16_value)
