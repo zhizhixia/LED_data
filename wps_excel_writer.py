@@ -1,6 +1,6 @@
 """
 WPS Excel 数据写入程序
-功能：自动打开WPS表格，数据就绪向指定Excel文件的B列写入串口数据
+功能：自动打开WPS表格，数据就绪后向指定Excel文件的B列写入串口数据
 """
 
 import win32com.client
@@ -169,13 +169,13 @@ class WPSExcelManager:
             if self.workbook:
                 try:
                     self.workbook.Close(SaveChanges=False)
-                except:
+                except Exception:
                     pass
             
             if self.wps_app:
                 try:
                     self.wps_app.Quit()
-                except:
+                except Exception:
                     pass
             
             time.sleep(1)
@@ -206,7 +206,7 @@ class WPSExcelManager:
         
         try:
             pythoncom.CoUninitialize()
-        except:
+        except Exception:
             pass
 
 
@@ -222,7 +222,6 @@ def main():
     print(f"目标文件: {EXCEL_CONFIG['file_path']}")
     print(f"目标工作表: {EXCEL_CONFIG['sheet_name']}")
     print(f"数据行数: {EXCEL_CONFIG['data_rows']}")
-    print(f"更新间隔: {EXCEL_CONFIG['update_interval']}秒")
     print(f"串口: {SERIAL_CONFIG['port']}, 波特率: {SERIAL_CONFIG['baud_rate']}")
     print("=" * 50)
     

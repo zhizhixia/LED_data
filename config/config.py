@@ -6,7 +6,6 @@ EXCEL_CONFIG = {
     "file_path": r"C:\Users\17992\Desktop\LED显示execl版本20260318.xls",  #excel文件路径
     "sheet_name": "data",  #excel工作表名称
     "data_rows": 70,  #数据行数
-    "update_interval": 2.0,  #更新间隔（秒）
 }
 
 SERIAL_CONFIG = {
