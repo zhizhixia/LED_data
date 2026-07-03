@@ -101,6 +101,15 @@ class SerialPortManager:
         
         self.is_connected = False
     
+    def reconnect(self):
+        """
+        重新连接串口
+        返回：True表示成功，False表示失败
+        """
+        self.disconnect()
+        time.sleep(1)
+        return self.connect()
+    
     def read_data(self, expected_values=None):
         """
         从串口读取HEX数据并转换为浮点数

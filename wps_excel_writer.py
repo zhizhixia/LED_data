@@ -50,8 +50,9 @@ def update_global_data():
             else:
                 print("[WARNING] 串口无数据或数据格式不正确")
         else:
-            print("[WARNING] 串口未连接，等待重连...")
-            time.sleep(0.1)
+            print("[WARNING] 串口未连接，尝试重连...")
+            serial_manager.reconnect()
+            time.sleep(1)
 
 
 class WPSExcelManager:
