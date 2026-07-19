@@ -164,10 +164,14 @@ class SerialPortManager:
 
         return self._parse_hex_to_float(raw_bytes, expected_values)
 
-    def read_frame_blocking(self, expected_values=None):
+    def read_frame_blocking(self, expected_values=None, timeout_seconds=30):
+        """阻塞式读取一帧有效数据，支持超时退出"""
         if expected_values is None:
             from config import EXCEL_CONFIG
             expected_values = EXCEL_CONFIG["data_rows"]
+
+        max_consecutive_none = int(timeout_seconds / 0.05)   # 30s ÷ 0.05s = 600次
+        consecutive_none = 0
 
         while self.is_connected and self.serial_conn:
             with self.lock:
@@ -179,6 +183,10 @@ class SerialPortManager:
                     raw_bytes = self.serial_conn.read_all()
 
             if raw_bytes is None:
+                consecutive_none += 1
+                if consecutive_none >= max_consecutive_none:
+                    print(f"[WARNING] 串口读取超时（{timeout_seconds}秒内无有效帧），退出阻塞读取")
+                    return None
                 time.sleep(0.05)
                 continue
 
@@ -186,6 +194,11 @@ class SerialPortManager:
             if result is not None:
                 return result
 
+            # 有数据但帧无效（校验失败等），也计入无帧计数
+            consecutive_none += 1
+            if consecutive_none >= max_consecutive_none:
+                print(f"[WARNING] 串口读取超时（{timeout_seconds}秒内无有效帧），退出阻塞读取")
+                return None
             time.sleep(0.05)
 
         return None

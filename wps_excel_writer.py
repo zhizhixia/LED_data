@@ -27,10 +27,14 @@ def update_global_data():
     数据更新线程函数
     阻塞式读取串口数据帧，更新全局数组并通过 Event 通知主线程
     """
-    global global_data, serial_manager, frame_count
+    global global_data, serial_manager, frame_count, running
+
+    MAX_RECONNECT_RETRIES = 5
+    reconnect_attempts = 0
     
     while running:
         if serial_manager and serial_manager.is_connected:
+            reconnect_attempts = 0
             new_data = serial_manager.read_frame_blocking(EXCEL_CONFIG["data_rows"])
             
             if new_data and len(new_data) > 0:
@@ -50,7 +54,12 @@ def update_global_data():
             else:
                 print("[WARNING] 串口无数据或数据格式不正确")
         else:
-            print("[WARNING] 串口未连接，尝试重连...")
+            reconnect_attempts += 1
+            if reconnect_attempts > MAX_RECONNECT_RETRIES:
+                print(f"[ERROR] 重连失败超过 {MAX_RECONNECT_RETRIES} 次，停止重连")
+                running = False
+                break
+            print(f"[WARNING] 串口未连接，尝试重连 ({reconnect_attempts}/{MAX_RECONNECT_RETRIES})...")
             serial_manager.reconnect()
             time.sleep(1)
 
@@ -136,8 +145,8 @@ class WPSExcelManager:
                 start_cell = self.worksheet.Cells(1, 2)
                 end_cell = self.worksheet.Cells(len(data), 2)
                 self.worksheet.Range(start_cell, end_cell).Value = [[v] for v in data]
-                
-                self.workbook.Save()
+                # 不调用 Save()——数据已实时显示在 WPS 窗口中，不需要写盘
+                # 持久化通过程序正常退出时的 cleanup() 完成
                 print(f"[INFO] 数据写入成功: {data}")
                 return True
                 
@@ -249,7 +258,9 @@ def main():
         return
     
     last_frame = 0
-    
+    consecutive_write_fails = 0
+    MAX_WRITE_FAILS = 3
+
     try:
         while running:
             data_ready.wait(timeout=10.0)
@@ -265,7 +276,15 @@ def main():
                 last_frame = current_frame
             
             data_ready.clear()
-            excel_manager.write_data_to_column_b(data_to_write)
+            if not excel_manager.write_data_to_column_b(data_to_write):
+                consecutive_write_fails += 1
+                print(f"[ERROR] WPS写入失败 ({consecutive_write_fails}/{MAX_WRITE_FAILS})")
+                if consecutive_write_fails >= MAX_WRITE_FAILS:
+                    print("[FATAL] WPS相继写入失败，程序主动退出，等待watchdog重启...")
+                    running = False
+                    break
+            else:
+                consecutive_write_fails = 0
             
     except KeyboardInterrupt:
         print("[INFO] 收到中断信号，正在停止程序...")
