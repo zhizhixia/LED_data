@@ -125,16 +125,19 @@
 
 ## 接收处理流程
 
-程序在 `port.py` 的 `read_data()` 方法中实现完整的数据接收链路：
+程序在 `port.py` 的 `read_frame_blocking()` / `_try_read_frame()` 中实现完整数据接收链路：
 
 ```
-1. 缓冲区检查
-   in_waiting >= 233 ?
-     否 → 返回 None，等待下一轮
+1. 阻塞式轮询（read_frame_blocking）
+   while 串口已连接：
+     in_waiting >= 233 ?
+       否 → 计数器 +1，sleep(0.05)
+            连续 None 次数 >= 600（30 秒）→ 返回 None（超时退出）
+       是 → read_all() 读取全部字节
 
-2. 读取并搜索帧头
-   read_all() → 在原始字节中搜索 b'\x05\x10\x00\x00\x00\x70\xE0'
-     找不到   → 丢弃，返回 None
+2. 搜索帧头（_try_read_frame）
+   在原始字节中搜索 b'\x05\x10\x00\x00\x00\x70\xe0'
+     找不到    → 丢弃缓冲区，返回 None
      找到且前面有垃圾字节 → 丢弃前 N 字节
 
 3. 完整性检查
@@ -146,21 +149,45 @@
    与字节 231~232 比对
       不匹配 → 丢弃，返回 None
 
-5. 数据解析
-   提取 IEEE754 浮点数（字节 7~190）
-   提取 INT16 整数（字节 191~230）
-   返回合并后的数值列表
+5. 数据解析（_parse_hex_to_float）
+   提取 IEEE754 浮点数（字节 7~190，46 个）
+   提取 INT16 整数（字节 191~230，20 个）
+   返回合并后的 66 个数值列表
 
-6. Excel 写入
-   守护线程将解析结果存入 global_data
-   主线程每 2 秒写入 Excel 的 data 工作表 B 列
+6. 全局数据更新（update_global_data 守护线程）
+   解析成功 → data_lock 下更新 global_data → data_ready.Event() 通知
+
+7. Excel 写入（主线程）
+   data_ready.wait(timeout=10)
+   比对 frame_count 变化后复制数据出锁
+   write_data_to_column_b() 写入 data 工作表 B 列
+   写入单元格后不调用 Save()（数据已在 WPS 窗口实时显示）
+   程序正常退出时由 cleanup() 统一 Save()
 ```
 
-### 容错机制
+### 有效数据量说明
 
-- **帧同步**：通过搜索帧头实现自同步，缓冲区中的垃圾数据或残帧自动跳过
-- **数据校验**：CRC-16 保证数据完整性，校验失败的帧直接丢弃
-- **线程安全**：串口读取与 Excel 写入使用独立锁（`self.lock` / `data_lock`），互不阻塞
+一帧 233 字节，解析后产生 **66 个有效数值**（46 个 IEEE754 + 20 个 INT16），按顺序写入 Excel 的 `data` 工作表 B1:B66。配置中 `data_rows` 为 70，多出 4 行（B67:B70）保持 `0.0` 占位预置。
+
+### 容错与自愈机制
+
+| 故障场景 | 处理流程 |
+|----------|----------|
+| **帧同步** | 搜索帧头实现自同步，缓冲区中的垃圾数据或残帧自动跳过 |
+| **数据校验** | CRC-16 保证数据完整性，校验失败的帧直接丢弃 |
+| **线程安全** | 串口读取与 Excel 写入使用独立锁（`self.lock` / `data_lock`），互不阻塞 |
+| **串口垃圾数据** | 30 秒（600 次轮询）内无有效帧 → `read_frame_blocking` 返回 None |
+| **串口断线** | `update_global_data` 调用 `reconnect()`，限 5 次失败后设置 `running=False` |
+| **WPS 崩溃 / COM 失败** | `write_data_to_column_b` 重试 3 次，主循环累计 3 次失败后主动退出 |
+| **程序退出** | `cleanup()` 保存工作簿一次；`run.bat` watchdog 等 5 秒后重启整个进程 |
+
+### Save 策略
+
+| 时机 | 行为 | 原因 |
+|------|------|------|
+| 每次单元格写入 | **不调用 `Save()`** | COM 高频 Save 是 WPS 崩溃主因，900 次/小时→0 次/小时 |
+| 程序退出（`cleanup`） | 调用 `workbook.Save()` + `Close(SaveChanges=True)` | 保留最终状态持久化兜底 |
+| WPS 崩溃未恢复 | 程序已退出，未 Save 数据丢失 | 由 watchdog 重启后从最新帧继续 |
 
 ---
 
