@@ -1,7 +1,4 @@
-"""
-HEX数据验证程序
-功能：手动输入HEX数据，解析为浮点数并写入Excel
-"""
+"""手动输入 HEX 检查字段解析和表格写入，不连接串口。"""
 
 import sys
 import os
@@ -13,11 +10,7 @@ from wps_excel_writer import WPSExcelManager
 
 
 def hex_string_to_bytes(hex_string):
-    """
-    将HEX字符串转换为字节数组
-    参数：hex_string - HEX字符串，如 "AA BB CC DD" 或 "AABBCCDD"
-    返回：字节数组
-    """
+    """将 HEX 文本转为 bytes；长度为奇数或格式无效时记日志并返回 None。"""
     hex_string = hex_string.replace(" ", "").replace(",", "").replace("\n", "").replace("\t", "")
 
     if len(hex_string) % 2 != 0:
@@ -34,6 +27,7 @@ def hex_string_to_bytes(hex_string):
 
 
 def main():
+    """先打开配置的工作簿，再读入 HEX；正常结束时尝试保存并关闭。"""
     print("=" * 60)
     print("HEX数据验证程序")
     print(f"目标文件: {EXCEL_CONFIG['file_path']}")
@@ -65,6 +59,7 @@ def main():
             byte_data = hex_string_to_bytes(user_input)
 
             if byte_data:
+                # 这里只验证字段解析和写表，不走串口的帧头、长度和 CRC 检查。
                 values = parser._parse_hex_to_float(byte_data, EXCEL_CONFIG["data_rows"])
                 if values:
                     excel.write_data_to_column_b(values)

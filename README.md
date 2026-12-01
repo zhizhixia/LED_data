@@ -1,58 +1,42 @@
 # 集控室 LED 数据采集程序
 
-通过串口读取 Modbus RTU 设备数据，实时解析后写入 Excel 表格 B 列供 LED 大屏展示。专为 Windows 无人值守长期运行设计。
+在 Windows 上接收串口设备主动推送的 Modbus RTU 数据，把最新一帧解析后的数值写入 WPS/Excel 工作表 B 列，供 LED 大屏读取。程序不向设备发送请求，也不记录每一帧的历史。
 
 ## 功能
 
-- 串口连接（COM6，115200 baud，8N1）
-- Modbus RTU 帧同步（搜索帧头自同步）、CRC-16 校验
-- 解析 IEEE754 单精度浮点数（46 个）和 INT16 整数（20 个），共 **66 个有效值**
-- 事件驱动写入 WPS / Excel（数据就绪即写，无定时轮询）
-- **写入不 `Save()`**：COM 调用频率降到 0 次/小时，崩溃风险降低 50 倍
-- WPS / Excel 断连自动重连
-- **Watchdog 自动重启**：程序退出后 `run.bat` 等 5 秒自动重启
-- 串口 30 秒超时保护，防垃圾数据导致线程假死
+串口接收先找帧头、检查长度和 CRC-16，再解析 46 个 IEEE754 单精度浮点数和 20 个有符号 INT16。默认写入 `data` 工作表 B1:B66；B67:B70 不会被程序填零或清空。主线程收到通知后取最新数据，来不及写入的中间帧不会排队。
 
 ## 环境要求
 
-- Windows 操作系统（依赖 pywin32 COM 自动化）
-- Python 3.9+
-- WPS Office 或 Microsoft Excel
-- 串口设备（默认 COM6）
+- Windows、Python 3.9+、WPS Office 或 Microsoft Excel。
+- 生产运行需要串口设备（仓库记录的默认端口为 COM6）。
+- 准备已有的 `.xls` 工作簿（Excel 97-2003），确认目标工作表存在、文件可写。启动和调试前先备份工作簿，不要用生产文件试写。
 
 ## 安装
+
+在运行程序所用的 Python 环境中安装依赖，版本下限见 `requirements.txt`：
 
 ```powershell
 pip install pywin32 pyserial
 ```
 
+`run.bat` 使用 `conda run -n port python wps_excel_writer.py`，使用该启动方式时，确保启动环境能找到 `conda`，且 `port` 环境中已安装依赖。
+
 ## 快速开始
 
-1. 编辑 `config/config.py`，修改串口端口和 Excel 文件路径：
+1. 在 `config/config.py` 核对 `SERIAL_CONFIG["port"]`、`EXCEL_CONFIG["file_path"]` 和 `EXCEL_CONFIG["sheet_name"]`。目标路径含本机用户名，换机器部署时必须核对；修改配置后重启程序。
+2. 无人值守运行时双击 `run.bat`。脚本切换到自身目录，Python 进程退出后等待 5 秒再启动，不区分退出码。
+3. 如需单次运行，从项目根目录执行：
 
-```python
-SERIAL_CONFIG = {
-    "port": "COM6",       # 你的串口号
-    ...
-}
+   ```powershell
+   python wps_excel_writer.py
+   ```
 
-EXCEL_CONFIG = {
-    "file_path": r"你的Excel文件路径.xls",
-    ...
-}
-```
-
-2. 无人值守生产运行（推荐），双击 `run.bat`，程序退出后会自动在 5 秒后重启。
-
-3. 单次运行（无 watchdog）：
-
-```powershell
-python wps_excel_writer.py
-```
-
-4. 手动停止 watchdog：连按两次 `Ctrl+C`（第一次中断 Python，第二次终止 batch 循环）。
+4. 单次运行按 `Ctrl+C` 停止；用 `run.bat` 启动时，还要中断批处理循环。如果第一次 `Ctrl+C` 只中断了 Python，再按一次并确认启动窗口不再重启。
 
 ## 配置参考
+
+以下为仓库文档所列默认值；以部署使用的 `config/config.py` 为准。
 
 ### 串口参数
 
@@ -63,7 +47,7 @@ python wps_excel_writer.py
 | `data_bits` | 8 | 数据位 |
 | `stop_bits` | 1 | 停止位 |
 | `parity` | N | 校验位 |
-| `timeout` | 2.0 | pyserial 读超时（秒） |
+| `timeout` | 2.0 | pyserial 读超时（秒），不是等待有效帧的轮询预算 |
 | `data_offset` | 7 | IEEE754 浮点数起始偏移 |
 | `data_offset_int16` | 191 | INT16 起始偏移 |
 | `frame_length` | 233 | 数据帧长度（字节） |
@@ -73,82 +57,51 @@ python wps_excel_writer.py
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `file_path` | 目标文件路径 | Excel 文件（必须存在） |
-| `sheet_name` | data | 工作表名称 |
-| `data_rows` | 70 | 写入行数（66 个有效值 + 4 行预置 0.0） |
+| `file_path` | 本机桌面上的目标 `.xls` 路径 | 已存在的工作簿 |
+| `sheet_name` | `data` | 目标工作表 |
+| `data_rows` | 70 | 启动日志中的“数据行数”：生产入口保留值的上限，不是实际写入行数 |
 
 ### WPS 参数
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `app_names` | 4 个 ProgID | WPS/Excel ProgID 列表（按优先级） |
-| `reconnect_cooldown` | 5 | 重连冷却秒数 |
-| `max_retries` | 3 | 写入最大重试次数 |
+| `app_names` | `Ket.Application` → `ET.Application` → `Excel.Application` → `Kwps.Application` | 依次尝试，直到应用打开目标工作表 |
+| `reconnect_cooldown` | 5 | 两次实际重连尝试的间隔限制（秒） |
+| `max_retries` | 3 | 一次 B 列写入最多尝试的次数，含首次 |
 
 ## 数据协议
 
-基于 **Modbus RTU**，一帧 233 字节：
-
-| 字节 | 字段 | 说明 |
-|---|---|---|
-| 0 | 从站地址 | 固定 05 |
-| 1 | 功能码 | 10（预置多个寄存器） |
-| 2–3 | 起始地址 | 00 00 |
-| 4–5 | 寄存器数量 | 00 70（112 个） |
-| 6 | 数据字节数 | E0（224 字节） |
-| 7–190 | IEEE754 浮点数 | 46 个，大端序 |
-| 191–230 | INT16 整数 | 20 个，大端序 |
-| 231–232 | CRC-16 | Modbus 校验（小端） |
-
-解析后 66 个有效值按顺序写入 `data` 工作表 B 列（B1:B66），后 4 行（B67:B70）保持 0.0 占位。
-
-详细规范见 [PROTOCOL.md](PROTOCOL.md)。
+默认布局每帧 233 字节：7 字节帧头、184 字节大端 IEEE754、40 字节大端 INT16、2 字节小端 CRC。设备约每 4 秒推送一帧（协议文档记载，不是程序定时）。逐字节布局见 [PROTOCOL.md](PROTOCOL.md)。
 
 ## 容错机制
 
-| 故障 | 处理 |
-|------|------|
-| 串口断线 | 自动 `reconnect()`，限 5 次失败后程序退出 |
-| 串口垃圾数据 | 30 秒超时退出，进入重连流程 |
-| WPS 崩溃 | 写入失败累计 3 次后程序主动退出 |
-| 程序退出 | `run.bat` watchdog 等 5 秒后自动重启整个进程 |
+| 现象 | 程序行为与排查 |
+|---|---|
+| 启动时串口打不开 | 主程序直接返回。检查端口号、设备和端口是否被占用；通过 `run.bat` 启动时，脚本会重启程序。 |
+| 串口缺帧或连续坏帧 | 轮询次数耗尽后记录无有效帧，不改变连接标志；标志仍为已连接时继续等帧。默认预算按约 30 秒的轮询折算，不是严格的墙钟上限。 |
+| 运行中连接标志为未连接 | 采集线程最多尝试重连 5 次，仍未连接则通知主循环退出。串口读取本身抛出的 I/O 异常没有这层恢复，可能只终止采集线程。 |
+| WPS/Excel 写入失败 | 单次写入按 `max_retries` 尝试；尝试之间受重连冷却限制。主循环连续 3 次写入调用失败才主动退出，中间写入成功会清零。先核对工作簿路径、工作表和 Office 安装。 |
 
 ## 项目结构
 
-```
-├── wps_excel_writer.py   # 主程序：串口读取 → Excel 写入
-├── port.py               # 串口管理：连接、帧同步、CRC 校验、数据解析
-├── verify_hex.py         # 验证工具：手动粘贴 HEX 数据测试解析
-├── config/
-│   ├── __init__.py
-│   ├── config.py         # 配置文件
-│   └── codemap.md        # 配置模块 codemap
-├── requirements.txt      # 依赖
-├── realdata.txt          # 真实数据样本（参考）
-├── PROTOCOL.md           # 数据协议详细说明
-├── AGENTS.md             # AI 助手指令
-├── codemap.md            # 仓库 Atlas（codemap）
-├── run.bat               # Windows watchdog 启动脚本
-```
+- `run.bat`、`wps_excel_writer.py`：自动重启脚本和生产入口。
+- `port.py`、`verify_hex.py`：串口帧接收与解析、手动字段验证。
+- `config/`、`requirements.txt`：部署配置和依赖。
+- `realdata.txt`：现场参考数据；不是生产入口的输入文件。
+- [代码地图](codemap.md)、[协议说明](PROTOCOL.md)、[维护约束](AGENTS.md)。
 
 ## 验证工具
-
-不连接串口设备时可用 `verify_hex.py` 测试数据解析：
 
 ```powershell
 python verify_hex.py
 ```
 
-从 `realdata.txt` 复制完整一行粘贴即可验证解析结果。
+工具不连接串口，但会先通过 COM 打开配置中的工作簿，解析成功后尝试写入，输入 `q` 或按 `Ctrl+C` 结束时尝试保存。请把配置指向用于验证的副本。手工输入的 HEX 只走字段解析，不校验帧头、完整帧长度或 CRC，不能用来判断采集链路是否正常。仓库中的 `realdata.txt` 是现场参考资料，按现场授权使用。
 
 ## 注意事项
 
-- **仅支持 Windows**（依赖 `pywin32` COM 自动化）
-- 需要 WPS 或 Microsoft Excel 已安装
-- Excel 文件使用 `.xls` 格式（Excel 97-2003）
-- 程序必须从项目根目录运行（`sys.path` 依赖）
-- 串口设备每约 4 秒推送一帧数据
-- **写入不 Save**：数据写到单元格即实时显示，程序正常退出时才持久化到磁盘
+- 写入单元格不调用 `Save()`；正常走到清理流程时才尝试保存并关闭。重连会尝试不保存地关闭旧工作簿；进程强制结束或保存失败时，不能保证本轮显示的值已落盘。
+- 一般部署从项目根目录启动。`run.bat` 已自行切换目录；直接运行脚本时仍须让项目的 `config` 包可导入。
 
 ## 许可证
 

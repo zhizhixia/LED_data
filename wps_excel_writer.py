@@ -1,7 +1,4 @@
-"""
-WPS Excel 数据写入程序
-功能：自动打开WPS表格，数据就绪后向指定Excel文件的B列写入串口数据
-"""
+"""后台采集串口数据，主线程把最新快照写入 WPS/Excel 的 B 列。"""
 
 import win32com.client
 import pythoncom
@@ -23,10 +20,7 @@ serial_manager = None
 
 
 def update_global_data():
-    """
-    数据更新线程函数
-    阻塞式读取串口数据帧，更新全局数组并通过 Event 通知主线程
-    """
+    """发布最新有效数据；只有连接标志为假时才尝试重连。"""
     global global_data, serial_manager, frame_count, running
 
     MAX_RECONNECT_RETRIES = 5
@@ -37,12 +31,11 @@ def update_global_data():
             reconnect_attempts = 0
             new_data = serial_manager.read_frame_blocking(EXCEL_CONFIG["data_rows"])
             
-            if new_data and len(new_data) > 0:
+            if new_data:
                 validated_data = []
                 for value in new_data:
                     try:
-                        float_value = float(value)
-                        validated_data.append(round(float_value, 4))
+                        validated_data.append(round(float(value), 4))
                     except (ValueError, TypeError):
                         validated_data.append(0.0)
                 
@@ -65,12 +58,10 @@ def update_global_data():
 
 
 class WPSExcelManager:
-    """
-    WPS Excel 管理器类
-    负责连接WPS/Excel应用程序，打开文件，写入数据
-    """
+    """在调用线程内管理 WPS/Excel 的 COM 对象和目标工作簿。"""
     
     def __init__(self, file_path=None, sheet_name=None):
+        """记录目标文件和工作表，不打开应用。"""
         self.file_path = file_path or EXCEL_CONFIG["file_path"]
         self.sheet_name = sheet_name or EXCEL_CONFIG["sheet_name"]
         self.wps_app = None
@@ -80,10 +71,7 @@ class WPSExcelManager:
         self.reconnect_cooldown = WPS_CONFIG["reconnect_cooldown"]
 
     def initialize(self):
-        """
-        初始化WPS Excel管理器
-        返回：True表示成功，False表示失败
-        """
+        """先初始化当前线程的 COM，再打开工作簿；失败时记日志并返回 False。"""
         try:
             pythoncom.CoInitialize()
             self._connect_to_wps()
@@ -94,10 +82,7 @@ class WPSExcelManager:
             return False
 
     def _connect_to_wps(self):
-        """
-        连接到WPS表格或Excel应用程序
-        按优先级尝试不同的COM名称
-        """
+        """按配置顺序尝试 COM 应用，直到成功打开指定工作表。"""
         for app_name, app_desc in WPS_CONFIG["app_names"]:
             try:
                 self.wps_app = win32com.client.Dispatch(app_name)
@@ -113,9 +98,7 @@ class WPSExcelManager:
         raise Exception("无法连接到WPS表格或Excel，请确保已安装WPS Office或Microsoft Office")
 
     def _open_workbook(self):
-        """
-        打开Excel工作簿并获取指定工作表
-        """
+        """打开已有工作簿；打开或查找工作表失败时记录原因并重新抛出。"""
         try:
             self.workbook = self.wps_app.Workbooks.Open(self.file_path)
             try:
@@ -129,10 +112,9 @@ class WPSExcelManager:
             raise
 
     def write_data_to_column_b(self, data):
-        """
-        将数据写入Excel的B列
-        参数：data - 要写入的数据列表
-        返回：True表示成功，False表示失败
+        """从 B1 批量写入 data，不补齐、不清除余行，也不保存工作簿。
+
+        max_retries 是本次调用的总尝试次数；次数用完仍未写成时返回 False。
         """
         max_retries = WPS_CONFIG["max_retries"]
         retry_count = 0
@@ -145,8 +127,7 @@ class WPSExcelManager:
                 start_cell = self.worksheet.Cells(1, 2)
                 end_cell = self.worksheet.Cells(len(data), 2)
                 self.worksheet.Range(start_cell, end_cell).Value = [[v] for v in data]
-                # 不调用 Save()——数据已实时显示在 WPS 窗口中，不需要写盘
-                # 持久化通过程序正常退出时的 cleanup() 完成
+
                 print(f"[INFO] 数据写入成功: {data}")
                 return True
                 
@@ -164,10 +145,7 @@ class WPSExcelManager:
         return False
 
     def _reconnect(self):
-        """
-        重新连接WPS/Excel应用程序
-        用于处理连接断开或无响应的情况
-        """
+        """冷却期外尝试重开工作簿；关闭旧工作簿时不保存，重连失败只记日志。"""
         current_time = time.time()
         if current_time - self.last_reconnect_time < self.reconnect_cooldown:
             return
@@ -196,9 +174,7 @@ class WPSExcelManager:
             print(f"[ERROR] 重连失败: {e}")
 
     def cleanup(self):
-        """
-        清理资源，保存并关闭工作簿，退出应用程序
-        """
+        """先尝试保存再关闭；保存失败会跳过 Close，但仍尝试退出应用和释放 COM。"""
         try:
             if self.workbook:
                 self.workbook.Save()
@@ -221,10 +197,7 @@ class WPSExcelManager:
 
 
 def main():
-    """
-    主函数
-    启动串口连接、数据更新线程和Excel写入循环
-    """
+    """启动串口采集，在主线程消费快照；连续写入失败达到上限后退出。"""
     global running, serial_manager
     
     print("=" * 50)
@@ -272,6 +245,7 @@ def main():
                 if current_frame == last_frame:
                     data_ready.clear()
                     continue
+                # 只取最新快照，不逐帧排队；本次写入失败也不会再消费同一帧号。
                 data_to_write = global_data.copy()
                 last_frame = current_frame
             

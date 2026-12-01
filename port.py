@@ -1,7 +1,4 @@
-"""
-串口数据读取模块
-功能：配置串口连接、读取HEX数据、IEEE754浮点数转换
-"""
+"""接收串口固定长度帧，校验 CRC 后解析浮点数和有符号整数。"""
 
 import serial
 import serial.tools.list_ports
@@ -16,17 +13,11 @@ from config import SERIAL_CONFIG
 
 
 class SerialPortManager:
-    """
-    串口管理器类
-    负责串口的配置、连接、HEX数据读取和IEEE754浮点数转换
-    """
+    """管理串口连接，并按配置中的帧布局解析数据。"""
     
     def __init__(self, port_name=None, baud_rate=None, data_bits=None, 
                  stop_bits=None, parity=None, timeout=None):
-        """
-        初始化串口管理器
-        参数均可选，未指定时使用config中的默认值
-        """
+        """记录连接参数，不打开串口；假值（包括超时 0）沿用配置值。"""
         self.port_name = port_name or SERIAL_CONFIG["port"]
         self.baud_rate = baud_rate or SERIAL_CONFIG["baud_rate"]
         self.data_bits = data_bits or SERIAL_CONFIG["data_bits"]
@@ -42,10 +33,7 @@ class SerialPortManager:
         self.lock = threading.Lock()
     
     def list_available_ports(self):
-        """
-        列出所有可用的串口
-        返回：可用串口列表
-        """
+        """枚举系统报告的串口及其描述和硬件 ID，不尝试打开端口。"""
         ports = serial.tools.list_ports.comports()
         available_ports = []
         for port in ports:
@@ -57,10 +45,7 @@ class SerialPortManager:
         return available_ports
     
     def connect(self):
-        """
-        连接串口
-        返回：True表示成功，False表示失败
-        """
+        """打开配置的串口；打开失败时记录日志并返回 False。"""
         try:
             self.serial_conn = serial.Serial(
                 port=self.port_name,
@@ -89,9 +74,7 @@ class SerialPortManager:
             return False
     
     def disconnect(self):
-        """
-        断开串口连接
-        """
+        """尝试关闭串口；关闭异常只记日志，连接标志仍置为 False。"""
         if self.serial_conn and self.serial_conn.is_open:
             try:
                 self.serial_conn.close()
@@ -102,21 +85,13 @@ class SerialPortManager:
         self.is_connected = False
     
     def reconnect(self):
-        """
-        重新连接串口
-        返回：True表示成功，False表示失败
-        """
+        """先断开，等 1 秒再尝试打开，返回本次打开结果。"""
         self.disconnect()
         time.sleep(1)
         return self.connect()
     
     def read_data(self, expected_values=None):
-        """
-        从串口读取HEX数据并转换为浮点数
-        数据格式：从第8个字节开始，每4个字节为一组IEEE754单精度浮点数
-        参数：expected_values - 期望读取的浮点数个数
-        返回：浮点数列表，读取失败返回None
-        """
+        """检查一次串口缓冲区，取出并解析一帧；无有效帧或读取失败时返回 None。"""
         if expected_values is None:
             from config import EXCEL_CONFIG
             expected_values = EXCEL_CONFIG["data_rows"]
@@ -144,6 +119,7 @@ class SerialPortManager:
                 return None
 
     def _try_read_frame(self, raw_bytes, expected_values):
+        """只检查本批字节中首个帧头对应的帧，不保留半帧或扫描后续帧。"""
         header_pos = raw_bytes.find(self.frame_header)
         if header_pos == -1:
             print(f"[WARNING] 未找到帧头 {SERIAL_CONFIG['frame_header']}，丢弃 {len(raw_bytes)} 字节")
@@ -165,12 +141,15 @@ class SerialPortManager:
         return self._parse_hex_to_float(raw_bytes, expected_values)
 
     def read_frame_blocking(self, expected_values=None, timeout_seconds=30):
-        """阻塞式读取一帧有效数据，支持超时退出"""
+        """等到读出有效帧；未连接或用完轮询次数时返回 None，串口 I/O 异常向上传递。
+
+        timeout_seconds 换算成轮询次数，不是墙钟截止时间；返回 None 不改变连接状态。
+        """
         if expected_values is None:
             from config import EXCEL_CONFIG
             expected_values = EXCEL_CONFIG["data_rows"]
 
-        max_consecutive_none = int(timeout_seconds / 0.05)   # 30s ÷ 0.05s = 600次
+        max_consecutive_none = int(timeout_seconds / 0.05)
         consecutive_none = 0
 
         while self.is_connected and self.serial_conn:
@@ -182,19 +161,12 @@ class SerialPortManager:
                 else:
                     raw_bytes = self.serial_conn.read_all()
 
-            if raw_bytes is None:
-                consecutive_none += 1
-                if consecutive_none >= max_consecutive_none:
-                    print(f"[WARNING] 串口读取超时（{timeout_seconds}秒内无有效帧），退出阻塞读取")
-                    return None
-                time.sleep(0.05)
-                continue
+            if raw_bytes is not None:
+                result = self._try_read_frame(raw_bytes, expected_values)
+                if result is not None:
+                    return result
 
-            result = self._try_read_frame(raw_bytes, expected_values)
-            if result is not None:
-                return result
-
-            # 有数据但帧无效（校验失败等），也计入无帧计数
+            # 缓冲不足和解析不出有效帧共用轮询预算。
             consecutive_none += 1
             if consecutive_none >= max_consecutive_none:
                 print(f"[WARNING] 串口读取超时（{timeout_seconds}秒内无有效帧），退出阻塞读取")
@@ -204,63 +176,44 @@ class SerialPortManager:
         return None
     
     def _parse_hex_to_float(self, raw_bytes, expected_values):
-        """
-        解析HEX数据
-        - data_offset 到 data_offset_int16 之间：IEEE754单精度浮点数（每4字节）
-        - data_offset_int16 之后：INT16整数（每2字节）
-        参数：
-            raw_bytes: 原始字节数据
-            expected_values: 期望的数据个数
-        返回：数值列表
+        """按配置偏移解析数据体，不检查帧头或 CRC。
+
+        expected_values 保留给既有调用方，不控制返回数量。短输入会跳过不完整的浮点字段，
+        但 INT16 仍按配置的帧长读取，转换失败时记日志并填 0。
         """
         try:
             if len(raw_bytes) < self.data_offset:
                 print(f"[WARNING] 数据长度不足: 收到{len(raw_bytes)}字节")
                 return None
             
-            float_values = []
-            
+            values = []
             ieee754_start = self.data_offset
-            ieee754_end = self.data_offset_int16
-            ieee754_bytes = ieee754_end - ieee754_start
-            ieee754_count = ieee754_bytes // 4
-            
+            ieee754_count = (self.data_offset_int16 - ieee754_start) // 4
+
             for i in range(ieee754_count):
                 start_idx = ieee754_start + i * 4
                 if start_idx + 4 <= len(raw_bytes):
-                    float_bytes = raw_bytes[start_idx:start_idx + 4]
-                    float_value = self._bytes_to_float(float_bytes)
-                    float_values.append(round(float_value, 4))
-            
+                    value = self._bytes_to_float(raw_bytes[start_idx:start_idx + 4])
+                    values.append(round(value, 4))
+
             int16_start = self.data_offset_int16
-            int16_end = self.frame_length - 2
-            int16_idx = 0
-            while True:
-                start_idx = int16_start + int16_idx * 2
-                if start_idx + 2 <= int16_end:
-                    int16_bytes = raw_bytes[start_idx:start_idx + 2]
-                    int16_value = self._bytes_to_int16(int16_bytes)
-                    float_values.append(int16_value)
-                    int16_idx += 1
-                else:
-                    break
-            
-            if float_values:
-                print(f"[INFO] 解析数据成功: IEEE754({ieee754_count}个), INT16({int16_idx}个)")
-                return float_values
-            else:
-                return None
+            payload_end = self.frame_length - 2  # 排除帧尾 CRC。
+            # 每个起点必须在数据体内留足两个字节。
+            int16_offsets = range(int16_start, payload_end - 1, 2)
+            for start_idx in int16_offsets:
+                values.append(self._bytes_to_int16(raw_bytes[start_idx:start_idx + 2]))
+
+            if values:
+                print(f"[INFO] 解析数据成功: IEEE754({ieee754_count}个), INT16({len(int16_offsets)}个)")
+                return values
+            return None
                 
         except Exception as e:
             print(f"[ERROR] HEX数据解析失败: {e}")
             return None
     
     def _bytes_to_float(self, byte_data):
-        """
-        将4个字节转换为IEEE754单精度浮点数（大端序）
-        参数：byte_data - 4字节数据
-        返回：浮点数值
-        """
+        """读取大端 IEEE754 单精度值，解包失败时记日志并返回 0.0。"""
         try:
             float_value = struct.unpack('>f', byte_data)[0]
             return float_value
@@ -269,11 +222,7 @@ class SerialPortManager:
             return 0.0
     
     def _bytes_to_int16(self, byte_data):
-        """
-        将2个字节转换为INT16整数（大端序）
-        参数：byte_data - 2字节数据
-        返回：整数值
-        """
+        """读取大端有符号 16 位整数，解包失败时记日志并返回 0。"""
         try:
             int_value = struct.unpack('>h', byte_data)[0]
             return int_value
@@ -283,11 +232,7 @@ class SerialPortManager:
     
     @staticmethod
     def _crc16(data):
-        """
-        Modbus CRC-16 校验
-        参数：data - 待校验字节数据
-        返回：2字节校验值（小端序）
-        """
+        """计算 Modbus CRC-16，返回可与帧尾直接比对的两个小端字节。"""
         crc = 0xFFFF
         for byte in data:
             crc ^= byte
@@ -300,10 +245,7 @@ class SerialPortManager:
 
 
     def get_connection_status(self):
-        """
-        获取连接状态信息
-        返回：状态字典
-        """
+        """返回本地连接标志和参数，不探测设备是否在线。"""
         return {
             'port': self.port_name,
             'connected': self.is_connected,
@@ -318,13 +260,7 @@ class SerialPortManager:
 
 
 def create_serial_manager(port_name=None, baud_rate=None):
-    """
-    工厂函数：创建并连接串口管理器
-    参数：
-        port_name: 串口名称（可选）
-        baud_rate: 波特率（可选）
-    返回：SerialPortManager实例
-    """
+    """创建管理器并尝试连接；连接失败时仍返回管理器。"""
     manager = SerialPortManager(
         port_name=port_name,
         baud_rate=baud_rate
@@ -334,9 +270,7 @@ def create_serial_manager(port_name=None, baud_rate=None):
 
 
 def print_available_ports():
-    """
-    打印所有可用的串口信息
-    """
+    """打印系统枚举到的串口信息。"""
     print("\n" + "=" * 50)
     print("可用串口列表:")
     print("=" * 50)

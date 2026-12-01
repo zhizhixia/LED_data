@@ -1,119 +1,36 @@
-# Repository Atlas: LED_data
+# LED_data 代码地图
 
-## 项目职责
-
-集控室 LED 数据采集与展示程序。Windows 平台 Python 3 项目，通过串口读取 Modbus RTU 设备数据帧，实时解析后写入 WPS/Excel 表格的 B 列，供 LED 大屏实时展示。设计为无人值守长期运行，带 watchdog 自动重启。
+Windows 上的串口采集程序：接收设备主动推送的固定布局帧，把最新数据写入 WPS/Excel，供 LED 大屏读取。
 
 ## 系统入口
 
-| 文件 | 用途 |
-|------|------|
-| `wps_excel_writer.py` | 生产入口：启动串口数据线程 + WPS 写入主循环 |
-| `verify_hex.py` | 开发工具：手动粘贴 HEX 字符串，解析并写入 Excel 验证 |
-| `port.py` | 串口管理：连接、帧同步、CRC 校验、HEX→数值解析 |
-| `run.bat` | Windows watchdog 批处理：程序退出后 5 秒自动重启 |
-| `config/config.py` | 配置文件：串口参数、Excel 路径、WPS COM 名称 |
+| 文件 | 维护时从这里查 |
+|---|---|
+| `run.bat` | 切换到脚本目录，用 Conda 的 `port` 环境启动 Python；进程退出后等待 5 秒再启动。不会监测线程或窗口是否仍更新。 |
+| `wps_excel_writer.py` | `main()` 启动串口采集线程，在主线程打开工作簿、写入和清理 COM。 |
+| `port.py` | `SerialPortManager` 负责串口开关、读帧和字段解析；直接执行此文件会枚举并尝试连接串口。 |
+| `verify_hex.py` | `main()` 打开目标工作簿，交互输入 HEX；不接串口，但会写表。 |
+| `config/` | [配置项与引用位置](config/codemap.md)。 |
 
-## 架构总览
+## 串口接收
 
-```
-run.bat (watchdog)
-    │
-    ▼
-wps_excel_writer.py (主进程)
-    │
-    ├─── 数据线程 (daemon, update_global_data)
-    │       │
-    │       ▼
-    │    SerialPortManager.read_frame_blocking()  ← 30 秒超时保护
-    │       │
-    │       ▼
-    │    _try_read_frame() → CRC 校验 → _parse_hex_to_float()
-    │       │
-    │       └── 成功数据 → data_lock 保护下更新 global_data
-    │                                ↓
-    │                         data_ready.Event() 通知主线程
-    │
-    └─── 主线程 (main while running)
-            │
-            ▼
-         data_ready.wait(timeout=10)
-            │
-            ▼
-         write_data_to_column_b()
-            │
-            ├─ 成功 → 重置 consecutive_write_fails = 0
-            └─ 失败 → consecutive_write_fails +1
-                       │
-                       └─ ≥3 次 → running = False → 退出
-                                    ↓
-                                cleanup() Save() → 退出
-                                    ↓
-                              run.bat 等待 5s → goto restart
-```
+`update_global_data()` 调用 `read_frame_blocking()`。串口锁下检查 `in_waiting`，足一帧才调用 `read_all()`，之后出锁校验和解析。`_try_read_frame()` 只检查本次读出的首个帧头：头后不足一帧或 CRC 不匹配即返回 `None`，不留残字节，也不再搜索第二个帧头。同一批中即使有后续完整帧，也不会另行处理。
 
-## 数据流与控制流
+等待预算是 `int(timeout_seconds / 0.05)` 次无有效帧的轮询；未凑足字节和校验失败都计数。默认参数 `30` 用于计算预算，不是墙钟截止时间。预算用完返回 `None`，不改变连接标志；仍标为连接时，采集线程会再次读取。只有连接标志为否时才走最多 5 次的重连分支。阻塞读取里的串口 I/O 异常没有被采集线程捕获，线程异常退出不等同于进程退出。另一个入口 `read_data()` 只检查一轮，读取和处理都在串口锁内，捕获异常后返回 `None`。
 
-### 串口数据流
-1. Modbus 设备主动推送 233 字节帧（约 4 秒/帧）
-2. `read_frame_blocking` 按 0.05s 间隔轮询 `in_waiting`
-3. 缓冲区 ≥ 233 字节 → `read_all()` 取出全部字节
-4. `_try_read_frame` 搜索帧头（`05 10 00 00 00 70 E0`），跳过垃圾前缀
-5. CRC-16 Modbus 校验通过 → `_parse_hex_to_float` 解析
-6. 返回 66 个值（46 IEEE754 + 20 INT16）
+`_parse_hex_to_float()` 依配置偏移切出大端 IEEE754 和有符号 INT16，浮点值经 `round(value, 4)`。`expected_values` 保留给既有调用方，不控制输出数量。`verify_hex.py` 直接调用这一层，跳过串口的帧头、完整帧长度和 CRC 检查；长度达到解析起点但仍不完整的输入，缺失的 INT16 字段可能以 `0` 返回。字段布局见 [PROTOCOL.md](PROTOCOL.md)。
 
-### Excel 写入流
-1. 数据线程解析成功 → `data_lock` 下更新 `global_data` → `data_ready.set()`
-2. 主线程 `data_ready.wait(10)` 唤醒
-3. 比对 `frame_count` 变化，复制数据出锁
-4. `write_data_to_column_b` COM 写入单元格 → **不调用 Save()**
-5. 程序退出时 `cleanup()` 统一 Save 持久化
+## 数据交接与表格写入
 
-## 关键设计决策
+1. 采集线程将解析结果转为浮点数并舍入，转换捕获到 `ValueError` 或 `TypeError` 时填 `0.0`；只保留前 `data_rows` 项，不补齐。在 `data_lock` 下替换 `global_data` 并递增 `frame_count`，出锁后通知 `data_ready`。
+2. 主线程等通知或等待 10 秒超时，比较帧号。帧号未变则跳过；有新帧时在锁内复制最新数据并记为已取，出锁清除通知再调用 COM。不逐帧排队；一次写入调用最终失败，不会再取同一帧号。
+3. `WPSExcelManager.initialize()` 在调用线程先执行 `CoInitialize()`，再按配置顺序尝试打开工作簿与目标工作表。初始化失败，生产入口断开串口并返回，不经过主循环的 `finally`；手动工具也会直接返回。
+4. `write_data_to_column_b()` 批量写 B1 到 B`len(data)`，不保存，也不动其余行。单次调用由 `max_retries` 限制尝试次数；主循环另计连续失败的调用次数，3 次才退出，成功会清零。
+5. `_reconnect()` 受冷却限制，尝试关闭旧工作簿时用 `SaveChanges=False`。生产主循环的 `finally` 先断开串口，再由 `cleanup()` 尝试 `Save()`、`Close(SaveChanges=True)`、退出应用和释放 COM。若 `Save()` 抛异常，同一个块里的 `Close()` 会跳过，之后仍会尝试退出应用和释放 COM。
 
-| 决策 | 原因 |
-|------|------|
-| 写入不调用 `Save()` | COM 调用频率从 900/小时降到 0，崩溃风险降 50 倍 |
-| 串口 30 秒超时保护 | 防止垃圾数据导致线程永久阻塞 |
-| 写入失败 3 次退出 | 主动退出 + watchdog 重启比"自愈重连"更可靠 |
-| `cleanup()` 保留 Save | 正常退出时持久化最终状态 |
+## 目录映射与文档索引
 
-## 目录映射
-
-| 目录/文件 | 职责 | 详细说明 |
-|-----------|------|----------|
-| `wps_excel_writer.py` | 主程序入口，多线程协调与 WPS COM 写入 | [根仓库入口](#系统入口) |
-| `port.py` | 串口管理器（Factory + Manager 模式） | [根仓库入口](#系统入口) |
-| `verify_hex.py` | 开发调试工具 | [根仓库入口](#系统入口) |
-| `config/` | 配置模块，dict-based 集中配置 | [查看](config/codemap.md) |
-
-## 文档索引
-
-| 文档 | 内容 |
-|------|------|
-| [README.md](README.md) | 用户快速开始与配置参考 |
-| [PROTOCOL.md](PROTOCOL.md) | Modbus RTU 帧协议详细规范 |
-| [AGENTS.md](AGENTS.md) | AI 助手开发约束与代码规范 |
-| [config/codemap.md](config/codemap.md) | 配置模块 codemap |
-
-## 设计模式
-
-- **Factory 模式**：`create_serial_manager()` 封装创建+连接
-- **Manager 模式**：`SerialPortManager` / `WPSExcelManager` 封装资源生命周期
-- **Observer 模式**：`data_ready.Event()` 实现数据线程 → 主线程通知
-- **Self-healing 模式**：watchdog + 失败计数 + 主动退出重启
-
-## 集成点
-
-- **串口**：pyserial，COM6，115200-8N1
-- **WPS COM**：`win32com.client.Dispatch`，渐进尝试 4 个 ProgID
-- **线程安全**：`port.lock`（串口访问）+ `data_lock`（全局数据）
-- **COM 线程**：`pythoncom.CoInitialize()` 必须在主线程 COM 调用前执行
-
-## 约束
-
-- Windows 平台专属（pywin32 COM）
-- 需要 WPS Office 或 Microsoft Excel
-- 需要串口设备（COM6 默认）
-- `.xls` 格式（Excel 97-2003）
-- 无 CI、无 linter、无类型检查器
+- [README.md](README.md)：安装、配置、启停和排查。
+- [PROTOCOL.md](PROTOCOL.md)：串口帧布局及数据解释。
+- [config/codemap.md](config/codemap.md)：配置模块。
+- [AGENTS.md](AGENTS.md)：开发和维护约束。仓库没有内置测试套件、CI、linter 或类型检查器配置。
