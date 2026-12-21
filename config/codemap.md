@@ -1,52 +1,40 @@
-# config/
+# config 配置地图
 
-## 职责
+[config.py](config.py) 定义三个字典，由 [__init__.py](__init__.py) 统一导出。命令行和手工工具使用源码配置。图形界面从这些默认值起步，优先恢复已保存的用户参数，开始时传入独立的串口和写表管理器，不修改全局字典。
 
-集中配置模块。将串口参数、Excel 路径、WPS COM 名称从代码中剥离，提供单一配置入口。
+## 工作簿
 
-## 设计
+| `EXCEL_CONFIG` 字段 | 默认值和使用位置 |
+|---|---|
+| `file_path` | 源码运行时取 [source_workbook.py](../source_workbook.py) 的 `DEFAULT_WORKBOOK`，保留原有部署路径。冻结运行时为空字符串，构建脚本不打包这个仅含个人文件名的模块。 |
+| `sheet_name` | `data`。工作表必须已存在。 |
+| `data_rows` | `70`。命令行采集的写入上限，只写前 `min(data_rows, 66)` 项。图形界面写 B1:B66，不补齐或清空 B67:B70。手工工具仍传入该参数，但它不控制解析数量。 |
 
-配置以 Python 字典定义在 `config.py`，由包的 `__init__.py` 导出。下表为仓库文档记录的默认值，实际部署以该文件为准。
+## 串口和协议
 
-### 配置结构
+| `SERIAL_CONFIG` 字段 | 默认值 | 说明 |
+|---|---|---|
+| `port` | `COM6` | 可手动填写或在界面刷新后选择 |
+| `baud_rate` | `115200` | 波特率 |
+| `data_bits` | `8` | 数据位 |
+| `stop_bits` | `1` | 停止位 |
+| `parity` | `N` | 无校验 |
+| `timeout` | `2.0` | pyserial 单次读超时，单位为秒 |
+| `data_offset` | `7` | 大端 IEEE754 Float32 起始字节，偏移从 0 计数 |
+| `data_offset_int16` | `191` | 大端有符号 INT16 起始字节 |
+| `frame_length` | `233` | 含末尾 2 字节小端 CRC |
+| `frame_header` | `05 10 00 00 00 70 E0` | 7 字节固定头 |
 
-| 配置项 | 字段 | 默认值 | 说明 |
-|--------|------|--------|------|
-| `EXCEL_CONFIG` | `file_path` | `C:\Users\xzh\Desktop\LED显示execl版本20260318.xls` | 目标 Excel 文件 |
-| | `sheet_name` | `"data"` | 工作表名称 |
-| | `data_rows` | `70` | 生产入口截取的最大数值个数，不补零、不清除余行 |
-| `SERIAL_CONFIG` | `port` | `"COM6"` | 串口端口 |
-| | `baud_rate` | `115200` | 波特率 |
-| | `data_bits` | `8` | 数据位 |
-| | `stop_bits` | `1` | 停止位 |
-| | `parity` | `"N"` | 校验位 |
-| | `timeout` | `2.0` | pyserial 读取超时（秒） |
-| | `data_offset` | `7` | IEEE754 浮点数起始偏移 |
-| | `data_offset_int16` | `191` | INT16 起始偏移（IEEE754 到此为止） |
-| | `frame_length` | `233` | 完整数据帧长度（字节） |
-| | `frame_header` | `"05 10 00 00 00 70 E0"` | 帧头固定字节（7 字节） |
-| `WPS_CONFIG` | `app_names` | `Ket.Application` → `ET.Application` → `Excel.Application` → `Kwps.Application` | 按顺序尝试的 COM ProgID（配置项还带应用说明） |
-| | `reconnect_cooldown` | `5` | 重连冷却时间（秒） |
-| | `max_retries` | `3` | 单次写入调用的尝试上限，含首次；不是主循环的连续失败退出阈值 |
+[port.py](../port.py) 按偏移计算两个字段数量及批量解包格式。协议参数不在界面开放。默认 30 秒没有有效帧触发重连，连续重连最多 5 次。上限见 [acquisition.py](../acquisition.py)。
 
-## 数据流
+## WPS 与 Excel
 
-```
-config.py (定义)
-    │
-    ├──▶ port.py       用 SERIAL_CONFIG
-    ├──▶ wps_excel_writer.py  用 EXCEL_CONFIG + SERIAL_CONFIG + WPS_CONFIG
-    └──▶ verify_hex.py 用 EXCEL_CONFIG + SERIAL_CONFIG，写表时经 WPSExcelManager 使用 WPS_CONFIG
-```
+| `WPS_CONFIG` 字段 | 默认值 | 说明 |
+|---|---|---|
+| `app_names` | `Ket.Application` → `ET.Application` → `Excel.Application` → `Kwps.Application` | [WPSExcelManager](../wps_excel_writer.py) 按顺序尝试，直到目标簿和工作表均可用 |
+| `reconnect_cooldown` | `5` | 两次实际表格重连的最小间隔，单位为秒 |
+| `max_retries` | `3` | 单次写入的尝试总数，含首次。任务另有连续 3 次写入调用失败的退出阈值 |
 
-## 集成点
+## 用户级文件
 
-- 被三个主模块导入：`port.py`、`wps_excel_writer.py`、`verify_hex.py`
-- `__init__.py` 使用 `__all__` 显式导出三个配置 dict
-- 三个脚本都把项目的上级目录插入 `sys.path`，以 `from config import ...` 导入配置；这不是改变当前工作目录。
-
-## 注意事项
-
-- `file_path` 硬编码用户名，跨机器部署时需手动修改
-- 修改后无需重新编译，重启程序即生效
-- 两个入口都不从环境变量或命令行参数读取这些配置。
+[led_settings.py](../led_settings.py) 的 `Settings` 保存六项串口参数、工作簿绝对路径及工作表名。界面只在点击**保存设置**时替换 `%LOCALAPPDATA%\LED_data\settings.json`。恢复时不访问工作簿或设备，保存和开始时校验路径。界面日志由 [led_log.py](../led_log.py) 写入同目录的 `LED_data.log`，另保留两份备份。详情见 [使用说明](../README.md)。

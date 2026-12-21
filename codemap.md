@@ -1,36 +1,49 @@
 # LED_data 代码地图
 
-Windows 上的串口采集程序：接收设备主动推送的固定布局帧，把最新数据写入 WPS/Excel，供 LED 大屏读取。
+Windows 集控室 LED 采集程序。串口被动接收数据，采集任务只保留最新有效快照，写表线程将数值批量交给 WPS 或 Excel。界面和命令行共用同一套接收、重连和写表逻辑。
 
-## 系统入口
+## 入口和边界
 
-| 文件 | 维护时从这里查 |
+| 文件 | 职责 |
 |---|---|
-| `run.bat` | 切换到脚本目录，用 Conda 的 `port` 环境启动 Python；进程退出后等待 5 秒再启动。不会监测线程或窗口是否仍更新。 |
-| `wps_excel_writer.py` | `main()` 启动串口采集线程，在主线程打开工作簿、写入和清理 COM。 |
-| `port.py` | `SerialPortManager` 负责串口开关、读帧和字段解析；直接执行此文件会枚举并尝试连接串口。 |
-| `verify_hex.py` | `main()` 打开目标工作簿，交互输入 HEX；不接串口，但会写表。 |
-| `config/` | [配置项与引用位置](config/codemap.md)。 |
+| [led_gui.py](led_gui.py) | `main()` 创建中文 Tk 窗口与滚动日志。`LedApp` 只在主线程操作控件，按需启动枚举线程或写表线程。启动待机。 |
+| [wps_excel_writer.py](wps_excel_writer.py) | `main()` 保留命令行启动即采集行为，在主线程执行 `Acquisition.run()`。`WPSExcelManager` 管理 COM。 |
+| [acquisition.py](acquisition.py) | `Acquisition` 持有单轮任务的条件变量、停止事件、状态和最新值。每轮新建实例。 |
+| [port.py](port.py) | `SerialPortManager` 管理串口和帧同步。`parse_preview_hex()`、`demo_hex()` 只处理内存数据。直接执行该文件会枚举并尝试连接串口。 |
+| [led_settings.py](led_settings.py) | `Settings` 解析表单和 JSON，保存时用同目录临时文件替换。用户级配置独立于源码配置。 |
+| [led_log.py](led_log.py) | `GuiLog` 将中文分级文本同时写入有界队列和滚动文件。文件不可写时通过队列报告。 |
+| [config/](config/codemap.md) | 协议、串口、工作簿、COM 重试参数。仅源码部署导入 [source_workbook.py](source_workbook.py) 的原始默认文件名。 |
+| [verify_hex.py](verify_hex.py) | 旧工具直接调用字段解析和写表接口，不接串口。它会打开、修改并保存工作簿。 |
+| [run.bat](run.bat) | 在 Conda 的 `port` 环境中循环启动命令行入口，进程退出后等待 5 秒。它不监视 GUI。 |
+| [build.bat](build.bat) | 从项目根目录构建窗口版单文件，构建依赖见 [requirements-build.txt](requirements-build.txt)。 |
 
-## 串口接收
+## 字节流到快照
 
-`update_global_data()` 调用 `read_frame_blocking()`。串口锁下检查 `in_waiting`，足一帧才调用 `read_all()`，之后出锁校验和解析。`_try_read_frame()` 只检查本次读出的首个帧头：头后不足一帧或 CRC 不匹配即返回 `None`，不留残字节，也不再搜索第二个帧头。同一批中即使有后续完整帧，也不会另行处理。
+1. `SerialPortManager.connect()` 打开端口。`read_frame_blocking()` 以单调时钟设置 30 秒有效帧截止时间。驱动有积压时一次最多读 64 KiB，空闲时阻塞等待足以组成一帧的字节，随后合并已到达的字节。单次驱动超时受剩余时间限制。`read_data()` 只处理当前已到达的字节。
+2. `_try_read_frame(raw_bytes, expected_values)` 拼接上次尾部并搜索固定帧头。完整候选帧按原查表 CRC-16 校验。错误时从该头后一字节继续找，有效时跨过整帧。只留不足一帧的尾部或可能组成帧头的后缀，断开时清空。
+3. 有效帧全部计数，每批仅将最后一个有效帧交给 `_parse_hex_to_float()`。完整数据体用缓存的 `Struct` 一次解包，46 个大端 Float32 舍入四位小数后接 20 个大端有符号 INT16。校验码为小端，字段布局见 [PROTOCOL.md](PROTOCOL.md)。
+4. `expected_values` 保留原调用签名，不决定字段数。手工解析小于偏移起点时返回 `None`，否则跳过残缺浮点数，缺少的整数填零。离线预览独立检查长度、固定头和 CRC，拒绝噪声、短帧和多帧，永不进入写表任务。
 
-等待预算是 `int(timeout_seconds / 0.05)` 次无有效帧的轮询；未凑足字节和校验失败都计数。默认参数 `30` 用于计算预算，不是墙钟截止时间。预算用完返回 `None`，不改变连接标志；仍标为连接时，采集线程会再次读取。只有连接标志为否时才走最多 5 次的重连分支。阻塞读取里的串口 I/O 异常没有被采集线程捕获，线程异常退出不等同于进程退出。另一个入口 `read_data()` 只检查一轮，读取和处理都在串口锁内，捕获异常后返回 `None`。
+## 线程、写表和退出
 
-`_parse_hex_to_float()` 依配置偏移切出大端 IEEE754 和有符号 INT16，浮点值经 `round(value, 4)`。`expected_values` 保留给既有调用方，不控制输出数量。`verify_hex.py` 直接调用这一层，跳过串口的帧头、完整帧长度和 CRC 检查；长度达到解析起点但仍不完整的输入，缺失的 INT16 字段可能以 `0` 返回。字段布局见 [PROTOCOL.md](PROTOCOL.md)。
+- `Acquisition.run()` 先连接串口，再启动 `_receive()`，在调用线程中初始化 Office、执行 `_write_latest()`、最终清理。GUI 使用后台写表线程，命令行使用主线程。两个入口都只在该线程创建和使用 COM 对象。
+- `_receive()` 在同一 `Condition` 下替换不可变数值元组、有效帧号和最近收帧时间，并通知消费者。`_write_latest()` 在锁内按帧号取最新快照，锁外调用 COM。慢写期间的更新合并为一次，失败后不把旧帧重新排队。
+- 读异常或有效帧超时后最多重连 5 次，重连成功后仍需收到有效帧才清零次数。未预期的工作线程异常会记录故障、设置停止事件并唤醒等待者。
+- `WPSExcelManager.initialize()` 在写表线程调用 `CoInitialize()` 后，按配置顺序用 `DispatchEx` 请求独立实例。检查已有同名簿、工作簿集合变化和只读状态，每个失败候选独立释放。进程归属无法确认时保留应用。
+- `write_data_to_column_b()` 构造二维列，默认一次赋给 `Range("B1:B66").Value`。命令行在交给写表方法前按 `data_rows` 截取，手工短输入只写实际行数，越过 B66 的请求被拒绝。单次调用最多尝试 3 次，重连冷却 5 秒。连续 3 次调用均失败结束任务，成功清零。
+- `stop()` 设置共享事件并通知条件变量。写表线程取消挂起的串口读取，等读线程退出，断开端口并调用 `cleanup()`。正常收尾保存一次，重连时不保存旧簿。保存失败保留窗口供人工处理。退出应用前再次确认没有其他工作簿，结束时释放 COM。
+- `LedApp._poll()` 在 Tk 主线程读取 `Status` 副本与日志。运行期间每约 200 毫秒刷新，待机时每约 500 毫秒检查。线程结束后读取最终状态，关窗等收尾完成再销毁窗口。预览结果仅存在于界面，编辑或切换来源时清空。
 
-## 数据交接与表格写入
+## 测试入口
 
-1. 采集线程将解析结果转为浮点数并舍入，转换捕获到 `ValueError` 或 `TypeError` 时填 `0.0`；只保留前 `data_rows` 项，不补齐。在 `data_lock` 下替换 `global_data` 并递增 `frame_count`，出锁后通知 `data_ready`。
-2. 主线程等通知或等待 10 秒超时，比较帧号。帧号未变则跳过；有新帧时在锁内复制最新数据并记为已取，出锁清除通知再调用 COM。不逐帧排队；一次写入调用最终失败，不会再取同一帧号。
-3. `WPSExcelManager.initialize()` 在调用线程先执行 `CoInitialize()`，再按配置顺序尝试打开工作簿与目标工作表。初始化失败，生产入口断开串口并返回，不经过主循环的 `finally`；手动工具也会直接返回。
-4. `write_data_to_column_b()` 批量写 B1 到 B`len(data)`，不保存，也不动其余行。单次调用由 `max_retries` 限制尝试次数；主循环另计连续失败的调用次数，3 次才退出，成功会清零。
-5. `_reconnect()` 受冷却限制，尝试关闭旧工作簿时用 `SaveChanges=False`。生产主循环的 `finally` 先断开串口，再由 `cleanup()` 尝试 `Save()`、`Close(SaveChanges=True)`、退出应用和释放 COM。若 `Save()` 抛异常，同一个块里的 `Close()` 会跳过，之后仍会尝试退出应用和释放 COM。
+从根目录运行 `python -B -m unittest discover -s tests -v`。文件测试在进程的 `TEMP` 目录下使用随机临时文件。没有真实串口、COM、Tk 窗口或工作簿操作。
 
-## 目录映射与文档索引
+| 测试 | 重点 |
+|---|---|
+| [test_port.py](tests/test_port.py) | 独立按位 CRC 与逐字段编码、所有帧切分点、伪头和坏帧、残留与读取上限、驱动超时。 |
+| [test_acquisition.py](tests/test_acquisition.py) | 受控线程交错、慢写合并、重连上限、连续失败清零、异常和停止唤醒。 |
+| [test_writer.py](tests/test_writer.py) | COM 顺序和线程归属、写入范围、重试冷却、清理失败、保护已有应用与工作簿。 |
+| [test_offline.py](tests/test_offline.py) | 严格预览、设置校验和原子替换、日志滚动及磁盘异常。 |
+| [test_gui.py](tests/test_gui.py) | 控件替身下验证待机、手动枚举、演示隔离、连续启停和关窗。 |
 
-- [README.md](README.md)：安装、配置、启停和排查。
-- [PROTOCOL.md](PROTOCOL.md)：串口帧布局及数据解释。
-- [config/codemap.md](config/codemap.md)：配置模块。
-- [AGENTS.md](AGENTS.md)：开发和维护约束。仓库没有内置测试套件、CI、linter 或类型检查器配置。
+使用与构建见 [README.md](README.md)，维护约束见 [AGENTS.md](AGENTS.md)。

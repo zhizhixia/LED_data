@@ -1,11 +1,17 @@
-"""
-项目配置文件
-"""
+"""串口协议、工作簿和 Office 连接配置。"""
+
+import sys
+
+
+if getattr(sys, "frozen", False):
+    DEFAULT_WORKBOOK = ""
+else:
+    from source_workbook import DEFAULT_WORKBOOK
 
 EXCEL_CONFIG = {
-    "file_path": r"C:\Users\xzh\Desktop\LED显示execl版本20260318.xls",  #excel文件路径
-    "sheet_name": "data",  #excel工作表名称
-    "data_rows": 70,  #数据行数
+    "file_path": DEFAULT_WORKBOOK,
+    "sheet_name": "data",  # 目标工作表
+    "data_rows": 70,  # 命令行采集写入行数上限，不补齐超出协议的行
 }
 
 SERIAL_CONFIG = {

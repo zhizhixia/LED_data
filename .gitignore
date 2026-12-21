@@ -5,3 +5,5 @@ __pycache__/
 port.tar.gz
 *.pyc
 *.pyo
+/build/
+/dist/

@@ -1,275 +1,240 @@
-"""后台采集串口数据，主线程把最新快照写入 WPS/Excel 的 B 列。"""
+"""命令行生产入口及同一线程内的 WPS/Excel 写入和清理。"""
 
-import win32com.client
-import pythoncom
-import time
-import threading
-import sys
+import logging
 import os
+import sys
+import threading
+import time
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from acquisition import Acquisition
 from config import EXCEL_CONFIG, SERIAL_CONFIG, WPS_CONFIG
-from port import SerialPortManager, print_available_ports
-
-global_data = [0.0] * EXCEL_CONFIG["data_rows"]
-data_lock = threading.Lock()
-running = True
-data_ready = threading.Event()
-frame_count = 0
-serial_manager = None
+from port import SerialPortManager, VALUE_COUNT, print_available_ports
 
 
-def update_global_data():
-    """发布最新有效数据；只有连接标志为假时才尝试重连。"""
-    global global_data, serial_manager, frame_count, running
+log = logging.getLogger("led.office")
 
-    MAX_RECONNECT_RETRIES = 5
-    reconnect_attempts = 0
-    
-    while running:
-        if serial_manager and serial_manager.is_connected:
-            reconnect_attempts = 0
-            new_data = serial_manager.read_frame_blocking(EXCEL_CONFIG["data_rows"])
-            
-            if new_data:
-                validated_data = []
-                for value in new_data:
-                    try:
-                        validated_data.append(round(float(value), 4))
-                    except (ValueError, TypeError):
-                        validated_data.append(0.0)
-                
-                with data_lock:
-                    global_data = validated_data[:EXCEL_CONFIG["data_rows"]]
-                    frame_count += 1
-                print(f"[INFO] 串口数据已更新: {global_data}")
-                data_ready.set()
-            else:
-                print("[WARNING] 串口无数据或数据格式不正确")
-        else:
-            reconnect_attempts += 1
-            if reconnect_attempts > MAX_RECONNECT_RETRIES:
-                print(f"[ERROR] 重连失败超过 {MAX_RECONNECT_RETRIES} 次，停止重连")
-                running = False
-                break
-            print(f"[WARNING] 串口未连接，尝试重连 ({reconnect_attempts}/{MAX_RECONNECT_RETRIES})...")
-            serial_manager.reconnect()
-            time.sleep(1)
+
+def _office_modules():
+    """仅在写表线程启动时加载 Windows COM 依赖。"""
+    import pythoncom
+    import win32com.client
+    import win32process
+
+    return pythoncom, win32com.client.DispatchEx, win32process
 
 
 class WPSExcelManager:
-    """在调用线程内管理 WPS/Excel 的 COM 对象和目标工作簿。"""
-    
+    """管理当前线程打开的目标工作簿，不接管用户已有的工作簿。"""
+
     def __init__(self, file_path=None, sheet_name=None):
-        """记录目标文件和工作表，不打开应用。"""
+        """记录目标和重试参数，构造时不接触 Office。"""
         self.file_path = file_path or EXCEL_CONFIG["file_path"]
         self.sheet_name = sheet_name or EXCEL_CONFIG["sheet_name"]
-        self.wps_app = None
-        self.workbook = None
-        self.worksheet = None
-        self.last_reconnect_time = 0
+        self.wps_app = self.workbook = self.worksheet = None
+        self.last_reconnect_time = None
         self.reconnect_cooldown = WPS_CONFIG["reconnect_cooldown"]
+        self.stop_event = threading.Event()
+        self.status = "未连接"
+        self.last_error = ""
+        self._com = self._dispatch = self._process = None
+        self._owns_app = False
 
     def initialize(self):
-        """先初始化当前线程的 COM，再打开工作簿；失败时记日志并返回 False。"""
-        try:
-            pythoncom.CoInitialize()
-            self._connect_to_wps()
-            print("[INFO] WPS Excel管理器初始化成功")
-            return True
-        except Exception as e:
-            print(f"[ERROR] 初始化失败: {e}")
+        """先初始化当前线程的 COM，部分初始化失败也在原线程清理。"""
+        if self._com is not None:
+            self.last_error = "表格连接尚未释放，不能重复初始化"
+            log.error(self.last_error)
             return False
+        self.status = "连接中"
+        self.last_reconnect_time = None
+        try:
+            com, self._dispatch, self._process = _office_modules()
+            com.CoInitialize()
+            self._com = com
+            if self._connect_to_wps():
+                return True
+        except Exception as exc:
+            self.last_error = f"初始化 Office 失败：{exc}"
+            log.error(self.last_error)
+        self.cleanup()
+        self.status = "连接失败"
+        return False
 
     def _connect_to_wps(self):
-        """按配置顺序尝试 COM 应用，直到成功打开指定工作表。"""
-        for app_name, app_desc in WPS_CONFIG["app_names"]:
-            try:
-                self.wps_app = win32com.client.Dispatch(app_name)
-                self.wps_app.Visible = True
-                self.wps_app.DisplayAlerts = False
-                
-                self._open_workbook()
-                print(f"[INFO] 成功连接到 {app_desc} ({app_name}) 并打开文件")
-                return
-            except Exception as e:
-                continue
-        
-        raise Exception("无法连接到WPS表格或Excel，请确保已安装WPS Office或Microsoft Office")
-
-    def _open_workbook(self):
-        """打开已有工作簿；打开或查找工作表失败时记录原因并重新抛出。"""
+        """按原有顺序请求独立实例，每次失败后先释放本次打开的对象。"""
         try:
-            self.workbook = self.wps_app.Workbooks.Open(self.file_path)
+            existing = set(self._process.EnumProcesses())
+        except Exception as exc:
+            existing = None
+            log.warning("无法核实 Office 进程归属，结束时将保留应用：%s", exc)
+
+        for name, description in WPS_CONFIG["app_names"]:
+            if self.stop_event.is_set():
+                return False
             try:
-                self.worksheet = self.workbook.Worksheets(self.sheet_name)
-                print(f"[INFO] 成功打开工作表: {self.sheet_name}")
-            except Exception as e:
-                print(f"[ERROR] 找不到工作表 '{self.sheet_name}': {e}")
-                raise
-        except Exception as e:
-            print(f"[ERROR] 打开工作簿失败: {e}")
-            raise
+                self.wps_app = self._dispatch(name)
+                self._open_workbook(existing)
+                self.last_error = ""
+                self.status = "已连接"
+                log.info("已通过 %s (%s) 打开工作表“%s”", description, name, self.sheet_name)
+                return True
+            except Exception as exc:
+                self.last_error = f"{name} 打开工作簿或工作表“{self.sheet_name}”失败：{exc}"
+                log.warning(self.last_error)
+                self._release_office(save=False)
+        self.last_error = "无法打开目标表格，请检查 Office、文件及工作表，详见连接日志"
+        log.error(self.last_error)
+        self.status = "连接失败"
+        return False
+
+    def _open_workbook(self, existing):
+        """拒绝接管已打开的同名簿，核对新进程后才允许最终退出应用。"""
+        app = self.wps_app
+        books = app.Workbooks
+        count = books.Count
+        if not count and not app.Visible and existing is not None:
+            try:
+                _, pid = self._process.GetWindowThreadProcessId(app.Hwnd)
+                self._owns_app = bool(pid) and pid not in existing
+            except Exception as exc:
+                log.warning("无法确认表格窗口归属，结束时将保留应用：%s", exc)
+        target = os.path.basename(self.file_path).casefold()
+        for index in range(1, count + 1):
+            if books.Item(index).Name.casefold() == target:
+                raise RuntimeError("同名工作簿已打开，请先保存并关闭它")
+        app.Visible = True
+        # 仅在本次独占的新进程中抑制打开提示，不改变已有应用的设置。
+        private_app = self._owns_app
+        if private_app:
+            alerts = app.DisplayAlerts
+            app.DisplayAlerts = False
+        try:
+            opened = books.Open(self.file_path)
+            # 打开返回到确认归属之间，任何异常都不能触发 Quit。
+            self._owns_app = False
+            if books.Count <= count:
+                raise RuntimeError("无法确认新打开的工作簿归属，为避免误关已保留原窗口")
+            self.workbook = opened
+            self._owns_app = private_app
+        finally:
+            if private_app:
+                app.DisplayAlerts = alerts
+        if opened.ReadOnly:
+            raise PermissionError("工作簿为只读，请检查文件占用和写入权限")
+        self.worksheet = opened.Worksheets(self.sheet_name)
 
     def write_data_to_column_b(self, data):
-        """从 B1 批量写入 data，不补齐、不清除余行，也不保存工作簿。
-
-        max_retries 是本次调用的总尝试次数；次数用完仍未写成时返回 False。
-        """
-        max_retries = WPS_CONFIG["max_retries"]
-        retry_count = 0
-        
-        while retry_count < max_retries:
-            try:
-                if self.worksheet is None:
-                    self._reconnect()
-                
-                start_cell = self.worksheet.Cells(1, 2)
-                end_cell = self.worksheet.Cells(len(data), 2)
-                self.worksheet.Range(start_cell, end_cell).Value = [[v] for v in data]
-
-                print(f"[INFO] 数据写入成功: {data}")
-                return True
-                
-            except Exception as e:
-                retry_count += 1
-                print(f"[WARNING] 写入数据失败 (尝试 {retry_count}/{max_retries}): {e}")
-                
-                if retry_count < max_retries:
-                    time.sleep(0.5)
-                    self._reconnect()
-                else:
-                    print("[ERROR] 达到最大重试次数，写入失败")
-                    return False
-        
+        """一次赋值写入 B 列，不触碰保留行，不逐帧保存。"""
+        if self._com is None:
+            self.last_error = "尚未初始化表格连接，无法写入"
+            log.error(self.last_error)
+            return False
+        if not 1 <= len(data) <= VALUE_COUNT:
+            self.last_error = f"写入行数超出范围：{len(data)}，允许 1 至 {VALUE_COUNT} 行"
+            log.error(self.last_error)
+            return False
+        address = f"B1:B{len(data)}"
+        column = tuple((v,) for v in data)
+        attempts = WPS_CONFIG["max_retries"]
+        for attempt in range(1, attempts + 1):
+            if self.stop_event.is_set():
+                return False
+            if self.worksheet is None or attempt > 1:
+                self._reconnect()
+            if self.stop_event.is_set():
+                return False
+            if self.worksheet is not None:
+                try:
+                    self.worksheet.Range(address).Value = column
+                    self.status = "已连接"
+                    self.last_error = ""
+                    return True
+                except Exception as exc:
+                    self.last_error = f"写入 {address} 失败：{exc}"
+            self.status = "写入失败"
+            log.warning("第 %d/%d 次尝试，%s", attempt, attempts, self.last_error)
+            if attempt < attempts and self.stop_event.wait(0.5):
+                return False
         return False
 
     def _reconnect(self):
-        """冷却期外尝试重开工作簿；关闭旧工作簿时不保存，重连失败只记日志。"""
-        current_time = time.time()
-        if current_time - self.last_reconnect_time < self.reconnect_cooldown:
-            return
-        
-        self.last_reconnect_time = current_time
-        print("[INFO] 尝试重新连接WPS...")
-        
-        try:
-            if self.workbook:
+        """冷却期内保留原连接，期满后重开目标工作簿。"""
+        now = time.monotonic()
+        if (self.last_reconnect_time is not None
+                and now - self.last_reconnect_time < self.reconnect_cooldown):
+            return False
+        self.last_reconnect_time = now
+        self.status = "重连中"
+        log.info("正在重新连接 WPS/Excel")
+        self._release_office(save=False)
+        if self.stop_event.wait(1):
+            return False
+        return self._connect_to_wps()
+
+    def _release_office(self, save):
+        """仅关闭自己打开的工作簿，保存失败时留下窗口供人工另存。"""
+        app, book, owned = self.wps_app, self.workbook, self._owns_app
+        self.worksheet = self.workbook = self.wps_app = None
+        self._owns_app = False
+        if book is not None:
+            if save:
                 try:
-                    self.workbook.Close(SaveChanges=False)
-                except Exception:
-                    pass
-            
-            if self.wps_app:
-                try:
-                    self.wps_app.Quit()
-                except Exception:
-                    pass
-            
-            time.sleep(1)
-            self._connect_to_wps()
-            print("[INFO] 重连成功")
-            
-        except Exception as e:
-            print(f"[ERROR] 重连失败: {e}")
+                    book.Save()
+                    log.info("工作簿已保存")
+                except Exception as exc:
+                    self.last_error = f"保存工作簿失败，已保留窗口，请手动另存：{exc}"
+                    log.error(self.last_error)
+                    return False
+            try:
+                book.Close(SaveChanges=False)
+            except Exception as exc:
+                self.last_error = f"关闭工作簿失败，已保留应用：{exc}"
+                log.error(self.last_error)
+                return False
+        if owned:
+            try:
+                if app.Workbooks.Count == 0:
+                    app.Quit()
+                else:
+                    log.info("仍有其他工作簿，保留应用窗口")
+            except Exception as exc:
+                self.last_error = f"检查或退出表格应用失败：{exc}"
+                log.error(self.last_error)
+                return False
+        return True
 
     def cleanup(self):
-        """先尝试保存再关闭；保存失败会跳过 Close，但仍尝试退出应用和释放 COM。"""
+        """保存一次并释放引用，配对释放成功初始化的 COM，可重复调用。"""
+        if self._com is None:
+            return True
+        self.status = "正在收尾"
         try:
-            if self.workbook:
-                self.workbook.Save()
-                self.workbook.Close(SaveChanges=True)
-                print("[INFO] 工作簿已保存并关闭")
-        except Exception as e:
-            print(f"[WARNING] 关闭工作簿时出错: {e}")
-        
-        try:
-            if self.wps_app:
-                self.wps_app.Quit()
-                print("[INFO] WPS应用程序已退出")
-        except Exception as e:
-            print(f"[WARNING] 退出WPS时出错: {e}")
-        
-        try:
-            pythoncom.CoUninitialize()
-        except Exception:
-            pass
+            ok = self._release_office(save=True)
+        finally:
+            com, self._com = self._com, None
+            self._dispatch = self._process = None
+            try:
+                com.CoUninitialize()
+            except Exception as exc:
+                self.last_error = f"释放 COM 失败：{exc}"
+                log.error(self.last_error)
+                ok = False
+        self.status = "已断开" if ok else "收尾失败"
+        return ok
 
 
 def main():
-    """启动串口采集，在主线程消费快照；连续写入失败达到上限后退出。"""
-    global running, serial_manager
-    
-    print("=" * 50)
-    print("WPS Excel 数据写入程序启动")
-    print(f"目标文件: {EXCEL_CONFIG['file_path']}")
-    print(f"目标工作表: {EXCEL_CONFIG['sheet_name']}")
-    print(f"数据行数: {EXCEL_CONFIG['data_rows']}")
-    print(f"串口: {SERIAL_CONFIG['port']}, 波特率: {SERIAL_CONFIG['baud_rate']}")
-    print("=" * 50)
-    
-    print_available_ports()
-    
-    serial_manager = SerialPortManager()
-    
-    if not serial_manager.connect():
-        print("[ERROR] 串口连接失败，程序退出")
-        return
-    
-    print(f"[INFO] 串口状态: {serial_manager.get_connection_status()}")
-    
-    data_thread = threading.Thread(target=update_global_data, daemon=True)
-    data_thread.start()
-    print("[INFO] 数据更新线程已启动")
-    
-    excel_manager = WPSExcelManager()
-    
-    if not excel_manager.initialize():
-        print("[ERROR] 无法初始化WPS Excel管理器，程序退出")
-        running = False
-        serial_manager.disconnect()
-        return
-    
-    last_frame = 0
-    consecutive_write_fails = 0
-    MAX_WRITE_FAILS = 3
-
+    """保留命令行启动方式，在主线程写表，退出后由原批处理决定重启。"""
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="[%(levelname)s] %(message)s")
+    task = Acquisition(SerialPortManager(), WPSExcelManager(), row_limit=EXCEL_CONFIG["data_rows"])
+    log.info("启动 LED 采集，目标 %s，工作表 %s，写入 B1:B%d",
+             EXCEL_CONFIG["file_path"], EXCEL_CONFIG["sheet_name"], task.write_rows)
+    log.info("串口 %s，波特率 %s", SERIAL_CONFIG["port"], SERIAL_CONFIG["baud_rate"])
     try:
-        while running:
-            data_ready.wait(timeout=10.0)
-            if not running:
-                break
-            
-            with data_lock:
-                current_frame = frame_count
-                if current_frame == last_frame:
-                    data_ready.clear()
-                    continue
-                # 只取最新快照，不逐帧排队；本次写入失败也不会再消费同一帧号。
-                data_to_write = global_data.copy()
-                last_frame = current_frame
-            
-            data_ready.clear()
-            if not excel_manager.write_data_to_column_b(data_to_write):
-                consecutive_write_fails += 1
-                print(f"[ERROR] WPS写入失败 ({consecutive_write_fails}/{MAX_WRITE_FAILS})")
-                if consecutive_write_fails >= MAX_WRITE_FAILS:
-                    print("[FATAL] WPS相继写入失败，程序主动退出，等待watchdog重启...")
-                    running = False
-                    break
-            else:
-                consecutive_write_fails = 0
-            
-    except KeyboardInterrupt:
-        print("[INFO] 收到中断信号，正在停止程序...")
-        running = False
-    except Exception as e:
-        print(f"[ERROR] 程序运行出错: {e}")
-        running = False
-    finally:
-        serial_manager.disconnect()
-        excel_manager.cleanup()
-        print("[INFO] 程序已退出")
+        print_available_ports()
+    except Exception as exc:
+        log.warning("串口枚举失败，继续尝试配置的端口：%s", exc)
+    task.run()
 
 
 if __name__ == "__main__":

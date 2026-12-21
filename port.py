@@ -1,23 +1,39 @@
-"""接收串口固定长度帧，校验 CRC 后解析浮点数和有符号整数。"""
+"""从被动串口流恢复最新有效帧，并保留手动字段验证接口。"""
 
-import serial
-import serial.tools.list_ports
-import threading
+import logging
 import struct
-import sys
-import os
+import threading
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import serial
+
 from config import SERIAL_CONFIG
 
 
+log = logging.getLogger("led.port")
+FLOAT_COUNT = (SERIAL_CONFIG["data_offset_int16"] - SERIAL_CONFIG["data_offset"]) // 4
+INT_COUNT = (SERIAL_CONFIG["frame_length"] - 2 - SERIAL_CONFIG["data_offset_int16"]) // 2
+VALUE_COUNT = FLOAT_COUNT + INT_COUNT
+_PAYLOAD = struct.Struct(f">{FLOAT_COUNT}f{INT_COUNT}h")
+_READ_LIMIT = 65536
+
+
+def _crc16_entry(value: int) -> int:
+    """预先算好一个字节的 Modbus 余数，避免每帧逐位循环。"""
+    for _ in range(8):
+        value = (value >> 1) ^ 0xA001 if value & 1 else value >> 1
+    return value
+
+
+_CRC16_TABLE = tuple(_crc16_entry(i) for i in range(256))
+
+
 class SerialPortManager:
-    """管理串口连接，并按配置中的帧布局解析数据。"""
-    
-    def __init__(self, port_name=None, baud_rate=None, data_bits=None, 
+    """单个读线程拥有串口，停止时其他线程可取消挂起的读取。"""
+
+    def __init__(self, port_name=None, baud_rate=None, data_bits=None,
                  stop_bits=None, parity=None, timeout=None):
-        """记录连接参数，不打开串口；假值（包括超时 0）沿用配置值。"""
+        """记录参数和本次采集的计数，不枚举或打开设备。"""
         self.port_name = port_name or SERIAL_CONFIG["port"]
         self.baud_rate = baud_rate or SERIAL_CONFIG["baud_rate"]
         self.data_bits = data_bits or SERIAL_CONFIG["data_bits"]
@@ -27,222 +43,226 @@ class SerialPortManager:
         self.data_offset = SERIAL_CONFIG["data_offset"]
         self.data_offset_int16 = SERIAL_CONFIG["data_offset_int16"]
         self.frame_length = SERIAL_CONFIG["frame_length"]
-        self.frame_header = bytes.fromhex(SERIAL_CONFIG["frame_header"].replace(" ", ""))
+        self.frame_header = bytes.fromhex(SERIAL_CONFIG["frame_header"])
         self.serial_conn = None
         self.is_connected = False
         self.lock = threading.Lock()
-    
+        self.frame_count = 0
+        self.crc_errors = 0
+        self.last_error = ""
+        self._tail = b""
+        self._next_crc_warning = 0.0
+
     def list_available_ports(self):
-        """枚举系统报告的串口及其描述和硬件 ID，不尝试打开端口。"""
-        ports = serial.tools.list_ports.comports()
-        available_ports = []
-        for port in ports:
-            available_ports.append({
-                'device': port.device,
-                'description': port.description,
-                'hwid': port.hwid
-            })
-        return available_ports
-    
+        """按需枚举串口，不尝试打开。"""
+        from serial.tools import list_ports
+
+        return [
+            {"device": p.device, "description": p.description, "hwid": p.hwid}
+            for p in list_ports.comports()
+        ]
+
     def connect(self):
-        """打开配置的串口；打开失败时记录日志并返回 False。"""
+        """打开串口，失败时保留系统原因并清理连接。"""
+        if self.serial_conn is not None:
+            self.disconnect()
+        self._tail = b""
         try:
             self.serial_conn = serial.Serial(
-                port=self.port_name,
-                baudrate=self.baud_rate,
-                bytesize=self.data_bits,
-                stopbits=self.stop_bits,
-                parity=self.parity,
-                timeout=self.timeout
+                port=self.port_name, baudrate=self.baud_rate, bytesize=self.data_bits,
+                stopbits=self.stop_bits, parity=self.parity, timeout=self.timeout,
             )
-            
-            if self.serial_conn.is_open:
-                self.is_connected = True
-                print(f"[INFO] 串口 {self.port_name} 连接成功")
-                print(f"       波特率: {self.baud_rate}, 数据位: {self.data_bits}, "
-                      f"停止位: {self.stop_bits}, 校验位: {self.parity}")
-                return True
-            else:
-                print(f"[ERROR] 串口 {self.port_name} 打开失败")
-                return False
-                
-        except serial.SerialException as e:
-            print(f"[ERROR] 串口连接失败: {e}")
+            if not self.serial_conn.is_open:
+                raise serial.SerialException("驱动未打开端口")
+        except Exception as exc:
+            self.last_error = f"无法打开串口 {self.port_name}：{exc}"
+            log.error(self.last_error)
+            self.disconnect()
             return False
-        except Exception as e:
-            print(f"[ERROR] 未知错误: {e}")
-            return False
-    
-    def disconnect(self):
-        """尝试关闭串口；关闭异常只记日志，连接标志仍置为 False。"""
-        if self.serial_conn and self.serial_conn.is_open:
-            try:
-                self.serial_conn.close()
-                print(f"[INFO] 串口 {self.port_name} 已断开")
-            except Exception as e:
-                print(f"[WARNING] 关闭串口时出错: {e}")
-        
-        self.is_connected = False
-    
-    def reconnect(self):
-        """先断开，等 1 秒再尝试打开，返回本次打开结果。"""
-        self.disconnect()
-        time.sleep(1)
-        return self.connect()
-    
-    def read_data(self, expected_values=None):
-        """检查一次串口缓冲区，取出并解析一帧；无有效帧或读取失败时返回 None。"""
-        if expected_values is None:
-            from config import EXCEL_CONFIG
-            expected_values = EXCEL_CONFIG["data_rows"]
-            
-        with self.lock:
-            if not self.is_connected or not self.serial_conn:
-                print("[ERROR] 串口未连接")
-                return None
-            
-            try:
-                if self.serial_conn.in_waiting < self.frame_length:
-                    return None
+        self.is_connected = True
+        self.last_error = ""
+        log.info("串口 %s 已连接，%s 波特，%s%s%s", self.port_name, self.baud_rate,
+                 self.data_bits, self.parity, self.stop_bits)
+        return True
 
-                raw_bytes = self.serial_conn.read_all()
-                return self._try_read_frame(raw_bytes, expected_values)
-                    
-            except serial.SerialTimeoutException:
-                print("[WARNING] 串口读取超时")
+    def cancel_read(self):
+        """唤醒阻塞读取，不从其他线程关闭串口。"""
+        with self.lock:
+            conn = self.serial_conn
+            if conn is not None:
+                try:
+                    conn.cancel_read()
+                except Exception as exc:
+                    log.warning("取消串口读取失败，将等待本次读超时：%s", exc)
+
+    def disconnect(self):
+        """清空残帧并释放串口，即使关闭失败也不再复用。"""
+        with self.lock:
+            conn, self.serial_conn = self.serial_conn, None
+            self.is_connected = False
+            self._tail = b""
+        if conn is not None:
+            try:
+                conn.close()
+                log.info("串口 %s 已断开", self.port_name)
+            except Exception as exc:
+                self.last_error = f"关闭串口 {self.port_name} 失败：{exc}"
+                log.error(self.last_error)
+                return False
+        return True
+
+    def reconnect(self, stop_event=None):
+        """断开后等待一秒再重连，停止请求可中断等待。"""
+        self.disconnect()
+        if (stop_event or threading.Event()).wait(1):
+            return False
+        return self.connect()
+
+    def _read_chunk(self, wait_seconds=None):
+        """有积压时直接取一批，空闲时阻塞等到可能凑齐一帧。"""
+        conn = self.serial_conn
+        try:
+            if not conn.is_open:
+                raise serial.SerialException("端口已关闭")
+            waiting = conn.in_waiting
+            if waiting:
+                return conn.read(min(waiting, _READ_LIMIT))
+            if wait_seconds is None:
+                return b""
+            # 临近有效帧截止时间时缩短最后一次读，不在每帧重配驱动。
+            timeout = min(self.timeout, wait_seconds)
+            if conn.timeout != timeout:
+                conn.timeout = timeout
+            raw = conn.read(self.frame_length - len(self._tail))
+            if raw:
+                waiting = conn.in_waiting
+                if waiting:
+                    raw += conn.read(min(waiting, _READ_LIMIT - len(raw)))
+            return raw
+        except Exception as exc:
+            self.is_connected = False
+            self.last_error = f"读取串口 {self.port_name} 失败：{exc}"
+            log.error(self.last_error)
+            return None
+
+    def read_data(self, expected_values=None):
+        """只处理已经到达的字节，不足一帧时留给下次读取。"""
+        if not self.is_connected:
+            log.error("串口 %s 未连接", self.port_name)
+            return None
+        raw = self._read_chunk()
+        return self._try_read_frame(raw, expected_values) if raw else None
+
+    def read_frame_blocking(self, expected_values=None, timeout_seconds=30, stop_event=None):
+        """用单调时钟限制等待时间，噪声和坏帧均不延长截止时间。"""
+        stop = stop_event or threading.Event()
+        deadline = time.monotonic() + timeout_seconds
+        while self.is_connected and not stop.is_set():
+            started = time.monotonic()
+            remaining = deadline - started
+            if remaining <= 0:
+                self.last_error = f"串口 {self.port_name} 在 {timeout_seconds:g} 秒内未收到有效帧"
+                log.warning(self.last_error)
                 return None
-            except serial.SerialException as e:
-                print(f"[ERROR] 串口读取错误: {e}")
+            raw = self._read_chunk(remaining)
+            if raw is None or stop.is_set():
                 return None
-            except Exception as e:
-                print(f"[ERROR] 数据处理错误: {e}")
-                return None
+            if not raw:
+                # 部分驱动会在读超时前空返回，补足等待，避免空转。
+                rest = min(remaining, self.timeout) - (time.monotonic() - started)
+                if rest > 0:
+                    stop.wait(rest)
+                continue
+            values = self._try_read_frame(raw, expected_values)
+            if values is not None:
+                self.last_error = ""
+                return values
+        return None
 
     def _try_read_frame(self, raw_bytes, expected_values):
-        """只检查本批字节中首个帧头对应的帧，不保留半帧或扫描后续帧。"""
-        header_pos = raw_bytes.find(self.frame_header)
-        if header_pos == -1:
-            print(f"[WARNING] 未找到帧头 {SERIAL_CONFIG['frame_header']}，丢弃 {len(raw_bytes)} 字节")
+        """扫描整批字节，只解包最后一帧；保留半帧或跨块帧头。"""
+        data = self._tail + raw_bytes if self._tail else raw_bytes
+        header, size = self.frame_header, self.frame_length
+        self._tail = b""
+        cursor = 0
+        latest = None
+        bad = 0
+        while cursor < len(data):
+            start = data.find(header, cursor)
+            if start < 0:
+                # 消费过的有效帧不能参与下一个帧头的匹配。
+                for length in range(min(len(header) - 1, len(data) - cursor), 0, -1):
+                    if data.endswith(header[:length]):
+                        self._tail = header[:length]
+                        break
+                break
+            end = start + size
+            if end > len(data):
+                self._tail = bytes(data[start:])
+                break
+            if self._crc16(data[start:end - 2]) != data[end - 2:end]:
+                bad += 1
+                cursor = start + 1  # 伪帧头后的数据内可能已有下一帧。
+                continue
+            latest = start
+            self.frame_count += 1
+            cursor = end
+
+        if bad:
+            self.crc_errors += bad
+            now = time.monotonic()
+            if now >= self._next_crc_warning:
+                log.warning("跳过 CRC 校验失败的帧，本次采集累计 %d 帧", self.crc_errors)
+                self._next_crc_warning = now + 30
+        if latest is None:
             return None
+        return self._parse_hex_to_float(data[latest:latest + size], expected_values)
 
-        if header_pos > 0:
-            print(f"[INFO] 丢弃前 {header_pos} 字节，在偏移 {header_pos} 处找到帧头")
-
-        if len(raw_bytes) - header_pos < self.frame_length:
-            return None
-
-        raw_bytes = raw_bytes[header_pos:header_pos + self.frame_length]
-
-        crc_calculated = self._crc16(raw_bytes[:-2])
-        if raw_bytes[-2:] != crc_calculated:
-            print(f"[WARNING] CRC校验失败，接收 {raw_bytes[-2:].hex(' ').upper()}，计算 {crc_calculated.hex(' ').upper()}")
-            return None
-
-        return self._parse_hex_to_float(raw_bytes, expected_values)
-
-    def read_frame_blocking(self, expected_values=None, timeout_seconds=30):
-        """等到读出有效帧；未连接或用完轮询次数时返回 None，串口 I/O 异常向上传递。
-
-        timeout_seconds 换算成轮询次数，不是墙钟截止时间；返回 None 不改变连接状态。
-        """
-        if expected_values is None:
-            from config import EXCEL_CONFIG
-            expected_values = EXCEL_CONFIG["data_rows"]
-
-        max_consecutive_none = int(timeout_seconds / 0.05)
-        consecutive_none = 0
-
-        while self.is_connected and self.serial_conn:
-            with self.lock:
-                if not self.is_connected or not self.serial_conn:
-                    return None
-                if self.serial_conn.in_waiting < self.frame_length:
-                    raw_bytes = None
-                else:
-                    raw_bytes = self.serial_conn.read_all()
-
-            if raw_bytes is not None:
-                result = self._try_read_frame(raw_bytes, expected_values)
-                if result is not None:
-                    return result
-
-            # 缓冲不足和解析不出有效帧共用轮询预算。
-            consecutive_none += 1
-            if consecutive_none >= max_consecutive_none:
-                print(f"[WARNING] 串口读取超时（{timeout_seconds}秒内无有效帧），退出阻塞读取")
-                return None
-            time.sleep(0.05)
-
-        return None
-    
     def _parse_hex_to_float(self, raw_bytes, expected_values):
-        """按配置偏移解析数据体，不检查帧头或 CRC。
-
-        expected_values 保留给既有调用方，不控制返回数量。短输入会跳过不完整的浮点字段，
-        但 INT16 仍按配置的帧长读取，转换失败时记日志并填 0。
-        """
-        try:
-            if len(raw_bytes) < self.data_offset:
-                print(f"[WARNING] 数据长度不足: 收到{len(raw_bytes)}字节")
-                return None
-            
-            values = []
-            ieee754_start = self.data_offset
-            ieee754_count = (self.data_offset_int16 - ieee754_start) // 4
-
-            for i in range(ieee754_count):
-                start_idx = ieee754_start + i * 4
-                if start_idx + 4 <= len(raw_bytes):
-                    value = self._bytes_to_float(raw_bytes[start_idx:start_idx + 4])
-                    values.append(round(value, 4))
-
-            int16_start = self.data_offset_int16
-            payload_end = self.frame_length - 2  # 排除帧尾 CRC。
-            # 每个起点必须在数据体内留足两个字节。
-            int16_offsets = range(int16_start, payload_end - 1, 2)
-            for start_idx in int16_offsets:
-                values.append(self._bytes_to_int16(raw_bytes[start_idx:start_idx + 2]))
-
-            if values:
-                print(f"[INFO] 解析数据成功: IEEE754({ieee754_count}个), INT16({len(int16_offsets)}个)")
-                return values
+        """解析字段，不校验帧头和 CRC，兼容手工工具的短输入和行数参数。"""
+        length = len(raw_bytes)
+        if length < self.data_offset:
+            log.warning("数据不足以到达字段起点，仅收到 %d 字节", length)
             return None
-                
-        except Exception as e:
-            print(f"[ERROR] HEX数据解析失败: {e}")
-            return None
-    
+        if length >= self.frame_length - 2:
+            fields = _PAYLOAD.unpack_from(raw_bytes, self.data_offset)
+            values = [round(v, 4) for v in fields[:FLOAT_COUNT]]
+            values.extend(fields[FLOAT_COUNT:])
+            return values
+
+        # 只有手工工具会传入短数据，跳过残缺浮点数，缺失的整数补零。
+        floats = min(FLOAT_COUNT, (length - self.data_offset) // 4)
+        integers = max(0, (length - self.data_offset_int16) // 2)
+        values = [round(v, 4) for v in struct.unpack_from(f">{floats}f", raw_bytes, self.data_offset)]
+        if integers:
+            values.extend(struct.unpack_from(f">{integers}h", raw_bytes, self.data_offset_int16))
+        log.warning("手工输入仅 %d 字节，解析 %d 个浮点数，缺少的 %d 个整数补零",
+                    length, floats, INT_COUNT - integers)
+        return values + [0] * (INT_COUNT - integers)
+
     def _bytes_to_float(self, byte_data):
-        """读取大端 IEEE754 单精度值，解包失败时记日志并返回 0.0。"""
+        """兼容旧接口，读取单个大端浮点数。"""
         try:
-            float_value = struct.unpack('>f', byte_data)[0]
-            return float_value
-        except struct.error as e:
-            print(f"[ERROR] IEEE754转换失败: {e}")
+            return struct.unpack(">f", byte_data)[0]
+        except struct.error as exc:
+            log.error("IEEE754 转换失败：%s", exc)
             return 0.0
-    
+
     def _bytes_to_int16(self, byte_data):
-        """读取大端有符号 16 位整数，解包失败时记日志并返回 0。"""
+        """兼容旧接口，读取单个大端有符号整数。"""
         try:
-            int_value = struct.unpack('>h', byte_data)[0]
-            return int_value
-        except struct.error as e:
-            print(f"[ERROR] INT16转换失败: {e}")
+            return struct.unpack(">h", byte_data)[0]
+        except struct.error as exc:
+            log.error("INT16 转换失败：%s", exc)
             return 0
-    
+
     @staticmethod
-    def _crc16(data):
+    def _crc16(data: bytes) -> bytes:
         """计算 Modbus CRC-16，返回可与帧尾直接比对的两个小端字节。"""
         crc = 0xFFFF
         for byte in data:
-            crc ^= byte
-            for _ in range(8):
-                if crc & 1:
-                    crc = (crc >> 1) ^ 0xA001
-                else:
-                    crc >>= 1
-        return struct.pack('<H', crc & 0xFFFF)
-
+            crc = (crc >> 8) ^ _CRC16_TABLE[(crc ^ byte) & 0xFF]
+        return struct.pack('<H', crc)
 
     def get_connection_status(self):
         """返回本地连接标志和参数，不探测设备是否在线。"""
@@ -257,6 +277,35 @@ class SerialPortManager:
                 'timeout': self.timeout
             }
         }
+
+
+def parse_preview_hex(text):
+    """离线预览只接受一帧完整的 HEX，禁止搜索、拼帧或补零。"""
+    if not text.strip():
+        raise ValueError("请粘贴一帧 HEX，或点击“一键演示”")
+    if len(text) > 4096:
+        raise ValueError("输入过长，预览一次只接受一帧")
+    compact = "".join(text.replace(",", " ").split())
+    try:
+        raw = bytes.fromhex(compact)
+    except ValueError as exc:
+        raise ValueError("HEX 必须是成对的十六进制数字，可用空格或逗号分隔") from exc
+    parser = SerialPortManager()
+    if len(raw) != parser.frame_length:
+        raise ValueError(f"帧长错误，需要 {parser.frame_length} 字节，实际 {len(raw)} 字节")
+    if not raw.startswith(parser.frame_header):
+        raise ValueError(f"帧头错误，需要 {parser.frame_header.hex(' ').upper()}")
+    if raw[-2:] != parser._crc16(raw[:-2]):
+        raise ValueError("CRC 校验失败，请检查帧尾和数据完整性")
+    return tuple(parser._parse_hex_to_float(raw, VALUE_COUNT))
+
+
+def demo_hex():
+    """用等差数列生成演示帧，不使用现场数据。"""
+    floats = [(i - 8) * 1.125 for i in range(FLOAT_COUNT)]
+    integers = [i * 10 - 90 for i in range(INT_COUNT)]
+    body = bytes.fromhex(SERIAL_CONFIG["frame_header"]) + _PAYLOAD.pack(*floats, *integers)
+    return (body + SerialPortManager._crc16(body)).hex(" ").upper()
 
 
 def create_serial_manager(port_name=None, baud_rate=None):
@@ -274,10 +323,10 @@ def print_available_ports():
     print("\n" + "=" * 50)
     print("可用串口列表:")
     print("=" * 50)
-    
+
     manager = SerialPortManager()
     ports = manager.list_available_ports()
-    
+
     if not ports:
         print("未检测到任何串口设备")
     else:
@@ -285,22 +334,22 @@ def print_available_ports():
             print(f"{i}. {port['device']}")
             print(f"   描述: {port['description']}")
             print(f"   硬件ID: {port['hwid']}")
-    
+
     print("=" * 50 + "\n")
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     print_available_ports()
-    
+
     print("测试串口管理器...")
     manager = create_serial_manager()
-    
+
     if manager.is_connected:
         print(f"\n连接状态: {manager.get_connection_status()}")
-        
+
         print("\n读取数据测试 (持续读取，按Ctrl+C停止):")
         try:
-            import time
             count = 0
             while True:
                 data = manager.read_data()
@@ -310,9 +359,9 @@ if __name__ == "__main__":
                 time.sleep(1)
         except KeyboardInterrupt:
             print("\n停止测试")
-        
+
         manager.disconnect()
     else:
         print("[ERROR] 无法连接串口")
-    
+
     print("\n测试完成")
